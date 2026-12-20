@@ -9,12 +9,12 @@ import RemotePairModal from './RemotePairModal';
 import ShortcutsModal, { DEFAULT_KEY_BINDINGS } from './ShortcutsModal';
 import BluetoothVerifierModal from './BluetoothVerifierModal';
 import { Pause, Play, Smartphone, ListOrdered, Clock, Download, X, ArrowLeft } from 'lucide-react';
-import { parseScriptBlocks, formatTime, tokenizeScript } from '../utils';
+import { parseScriptBlocks, formatTime, tokenizeScript, normalizeVoiceText } from '../utils';
 import { useOrientation } from '../hooks/useOrientation';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import InstallGuideModal from './InstallGuideModal';
 import RemoteLatencyIndicator from './RemoteLatencyIndicator';
-import { RemoteClient, RemoteStatus } from '../services/remoteService';
+import { RemoteClient, RemoteStatus, generateRoomCode } from '../services/remoteService';
 
 interface Props {
   script: SavedScript;
@@ -39,9 +39,9 @@ export default function PrompterView({
   const [isPlaying, setIsPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
   const [estimatedRemainingSeconds, setEstimatedRemainingSeconds] = useState(0);
-  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
-  const requestRef = useRef<number>();
-  const lastTimeRef = useRef<number>();
+  const [, setBookmarks] = useState<Bookmark[]>([]);
+  const requestRef = useRef<number | undefined>(undefined);
+  const lastTimeRef = useRef<number | undefined>(undefined);
 
   // Up-to-date refs to eliminate stale closures in WebSocket event handlers
   const isPlayingRef = useRef(isPlaying);
@@ -80,12 +80,22 @@ export default function PrompterView({
 
   const isVoiceFollowActiveRef = useRef(isVoiceFollowActive);
   isVoiceFollowActiveRef.current = isVoiceFollowActive;
+  const isCameraActiveRef = useRef(isCameraActive);
+  isCameraActiveRef.current = isCameraActive;
+  const scriptTitleRef = useRef(script.title);
+  scriptTitleRef.current = script.title;
+  const activeLineIndexRef = useRef(activeLineIndex);
+  activeLineIndexRef.current = activeLineIndex;
+  const programmaticScrollUntilRef = useRef(0);
+  const anyModalOpenRef = useRef(false);
   const voiceTargetScrollRef = useRef<number | null>(null);
   const isVoiceSpeakingRef = useRef<boolean>(false);
+  const voiceSuspendedRef = useRef<boolean>(false);
   const lastVoiceTimeRef = useRef<number>(0);
   const pwaState = usePWAInstall();
   const [isInstallGuideOpen, setIsInstallGuideOpen] = useState(false);
   const [showTabletTip, setShowTabletTip] = useState(!pwaState.isInstalled && (pwaState.isTablet || pwaState.isMobile));
+  anyModalOpenRef.current = isRemoteModalOpen || isShortcutsModalOpen || isBluetoothVerifierOpen || isEscaletaOpen || isInstallGuideOpen;
 
   // Parse Script Blocks for Escaleta
   const blocks = useMemo(() => parseScriptBlocks(script.content), [script.content]);
@@ -95,7 +105,7 @@ export default function PrompterView({
     if (propRoomCode) return propRoomCode;
     const cached = sessionStorage.getItem('tp_room_code');
     if (cached) return cached;
-    const generated = 'STUDIO-' + Math.floor(1000 + Math.random() * 9000);
+    const generated = generateRoomCode();
     sessionStorage.setItem('tp_room_code', generated);
     return generated;
   });
@@ -165,23 +175,26 @@ export default function PrompterView({
   // Broadcast state to remote controllers
   const syncStateToRemote = useCallback((override?: Partial<{ isPlaying: boolean; speed: number; fontSize: number; progressPercent: number }>) => {
     if (remoteClientRef.current) {
-      const dynamicSpeed = (isVoiceFollowActiveRef.current && smoothedCadenceRatioRef.current)
-        ? +(configRef.current.speed * smoothedCadenceRatioRef.current).toFixed(1)
-        : (override?.speed !== undefined ? override.speed : configRef.current.speed);
+      const dynamicSpeed = override?.speed !== undefined
+        ? override.speed
+        : (isVoiceFollowActiveRef.current && smoothedCadenceRatioRef.current)
+          ? +(configRef.current.speed * smoothedCadenceRatioRef.current).toFixed(1)
+          : configRef.current.speed;
 
       remoteClientRef.current.syncState({
         isPlaying: override?.isPlaying !== undefined ? override.isPlaying : isPlayingRef.current,
         speed: dynamicSpeed,
         fontSize: override?.fontSize !== undefined ? override.fontSize : configRef.current.fontSize,
         progressPercent: override?.progressPercent !== undefined ? override.progressPercent : progressRef.current,
-        scriptTitle: script.title,
+        scriptTitle: scriptTitleRef.current,
         estimatedRemaining: remainingRef.current
       });
     }
-  }, [script.title]);
+  }, []);
 
   // Handle Play/Pause with optional Countdown
   const triggerTogglePlay = useCallback(() => {
+    voiceSuspendedRef.current = false;
     if (isPlayingRef.current) {
       setIsPlaying(false);
       setShowCountdown(false);
@@ -291,7 +304,7 @@ export default function PrompterView({
         break;
       }
       case 'toggle_camera': {
-        const next = typeof payload?.enabled === 'boolean' ? payload.enabled : !isCameraActive;
+        const next = typeof payload?.enabled === 'boolean' ? payload.enabled : !isCameraActiveRef.current;
         setIsCameraActive(next);
         onUpdateConfigRef.current({ cameraEnabled: next });
         break;
@@ -313,7 +326,9 @@ export default function PrompterView({
               connectedAt: payload.connectedAt || Date.now(),
               lastSeen: Date.now(),
               bluetoothConnected: Boolean(payload.bluetoothConnected),
-              bluetoothDevices: payload.bluetoothDevices || [],
+              bluetoothDevices: Array.isArray(payload.bluetoothDevices)
+                ? payload.bluetoothDevices.filter((d: any) => typeof d === 'string').slice(0, 10)
+                : [],
               lastSignal: payload.lastSignal
             }, ...existing];
           });
@@ -345,7 +360,7 @@ export default function PrompterView({
       speed: configRef.current.speed,
       fontSize: configRef.current.fontSize,
       progressPercent: progressRef.current,
-      scriptTitle: script.title,
+      scriptTitle: scriptTitleRef.current,
       estimatedRemaining: remainingRef.current
     });
 
@@ -353,11 +368,22 @@ export default function PrompterView({
       client.destroy();
       remoteClientRef.current = null;
     };
-  }, [roomCode, script.title]);
+  }, [roomCode]);
 
   useEffect(() => {
     syncStateToRemote();
   }, [isPlaying, config.speed, config.fontSize, Math.round(progress), syncStateToRemote]);
+
+  // Dispositivo móvel sem sinal há 45s sai da lista
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setConnectedMobileDevices(prev => {
+        const fresh = prev.filter(d => Date.now() - d.lastSeen < 45_000);
+        return fresh.length === prev.length ? prev : fresh;
+      });
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, []);
 
   // AutoPlay on mount if triggered from remote
   useEffect(() => {
@@ -446,20 +472,24 @@ export default function PrompterView({
     const centerY = containerRect.top + containerRect.height * 0.45;
 
     const totalLines = script.content.split('\n').length;
+    // Linhas estão em ordem vertical: busca binária pelo centro mais próximo
+    let lo = 0;
+    let hi = totalLines - 1;
     let closestLine = 0;
     let minDiff = Infinity;
-
-    for (let i = 0; i < totalLines; i++) {
-      const el = document.getElementById(`prompter-line-${i}`);
-      if (el) {
-        const rect = el.getBoundingClientRect();
-        const lineCenter = rect.top + rect.height / 2;
-        const diff = Math.abs(lineCenter - centerY);
-        if (diff < minDiff) {
-          minDiff = diff;
-          closestLine = i;
-        }
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const el = document.getElementById(`prompter-line-${mid}`);
+      if (!el) break;
+      const rect = el.getBoundingClientRect();
+      const lineCenter = rect.top + rect.height / 2;
+      const diff = Math.abs(lineCenter - centerY);
+      if (diff < minDiff) {
+        minDiff = diff;
+        closestLine = mid;
       }
+      if (lineCenter < centerY) lo = mid + 1;
+      else hi = mid - 1;
     }
     return closestLine;
   }, [script.content]);
@@ -497,7 +527,7 @@ export default function PrompterView({
       });
     }
 
-    if (data.isSpeaking) {
+    if (data.isSpeaking && !voiceSuspendedRef.current) {
       lastVoiceTimeRef.current = performance.now();
       // Target specific word scroll position if available, fallback to line position
       let target: number | null = null;
@@ -517,11 +547,15 @@ export default function PrompterView({
   const handleVoiceCommand = useCallback((cmd: 'play' | 'pause' | 'speed_up' | 'speed_down' | 'restart') => {
     switch (cmd) {
       case 'pause':
+        voiceSuspendedRef.current = true;
+        isVoiceSpeakingRef.current = false;
+        setIsVoiceSpeakingState(false);
         setIsPlaying(false);
         setShowCountdown(false);
         syncStateToRemote({ isPlaying: false });
         break;
       case 'play':
+        voiceSuspendedRef.current = false;
         setIsPlaying(true);
         syncStateToRemote({ isPlaying: true });
         break;
@@ -538,9 +572,15 @@ export default function PrompterView({
         break;
       }
       case 'restart':
+        voiceSuspendedRef.current = true;
+        setIsPlaying(false);
+        setShowCountdown(false);
+        programmaticScrollUntilRef.current = Date.now() + 600;
         if (scrollRef.current) scrollRef.current.scrollTop = 0;
         voiceTargetScrollRef.current = 0;
         setActiveLineIndex(0);
+        setActiveWordIndex(0);
+        setActiveTrecho({ startIdx: 0, endIdx: 0 });
         setProgress(0);
         syncStateToRemote({ isPlaying: false, progressPercent: 0 });
         break;
@@ -552,7 +592,19 @@ export default function PrompterView({
     if (isVoiceFollowActive && scrollRef.current) {
       voiceTargetScrollRef.current = scrollRef.current.scrollTop;
     }
+    if (!isVoiceFollowActive) {
+      isVoiceSpeakingRef.current = false;
+      setIsVoiceSpeakingState(false);
+    }
   }, [isVoiceFollowActive]);
+
+  // Roteiro trocou: posição antiga pode estar além do fim do novo texto
+  useEffect(() => {
+    setActiveWordIndex(0);
+    setActiveTrecho({ startIdx: 0, endIdx: 0 });
+    setActiveLineIndex(0);
+    voiceTargetScrollRef.current = null;
+  }, [script.id, script.content]);
 
   // Render non-spoken cue cards, pauses, notes, and block headers
   const renderMarkerParts = (rawLine: string) => {
@@ -629,6 +681,12 @@ export default function PrompterView({
         );
       }
 
+      // Marcador sem ':' ou com parâmetro ([PAUSA: 3s], [SEÇÃO], [ÊNFASE])
+      // também não é fala: não consome índice de palavra.
+      if (/^\[(?:PAUSA|ÊNFASE|ENFASE|CUE|NOTA|BLOCO|SEÇÃO|SECAO|SEGMENTO)(?::[^\]]*)?\]$/i.test(part.trim()) &&
+          !upper.startsWith('[ÊNFASE:') && !upper.startsWith('[ENFASE:')) {
+        return null;
+      }
       const isEmphasis = upper.startsWith('[ÊNFASE:') || upper.startsWith('[ENFASE:');
       let textToRender = part;
       if (isEmphasis) {
@@ -641,7 +699,8 @@ export default function PrompterView({
       return (
         <span key={pIdx} className={isEmphasis ? 'font-bold' : ''}>
           {rawWords.map((rw, rwIdx) => {
-            const currentWordIdx = wordPointer++;
+            const isSpokenWord = normalizeVoiceText(rw.replace(/^[^\w\u00C0-\u017F]+|[^\w\u00C0-\u017F]+$/g, '')) !== '';
+            const currentWordIdx = isSpokenWord ? wordPointer++ : -1;
             const isWordInActiveTrecho = isVoiceFollowActive && isVoiceSpeakingState && (
               currentWordIdx >= activeTrecho.startIdx - 1 &&
               currentWordIdx <= activeTrecho.endIdx + 1
@@ -653,7 +712,7 @@ export default function PrompterView({
             return (
               <span
                 key={`${lineIdx}-${currentWordIdx}-${rwIdx}`}
-                id={`prompter-word-${currentWordIdx}`}
+                id={currentWordIdx >= 0 ? `prompter-word-${currentWordIdx}` : undefined}
                 data-word-idx={currentWordIdx}
                 className={`transition-all duration-150 inline-block mr-[0.28em] ${
                   isWordInActiveTrecho
@@ -675,11 +734,11 @@ export default function PrompterView({
   };
 
   // Content Renderer with visual cue markers and granular per-word DOM anchors
-  const renderContent = (content: string) => {
+  const renderContent = (content: string, idSuffix = '') => {
     const lines = content.split('\n');
     return lines.map((line, i) => {
       if (!line.trim()) {
-        return <div key={i} id={`prompter-line-${i}`} data-line-idx={i} className="h-6" />;
+        return <div key={i} id={`prompter-line-${i}${idSuffix}`} data-line-idx={i} className="h-6" />;
       }
 
       const isCurrentSpokenLine = isVoiceFollowActive && activeLineIndex === i;
@@ -687,7 +746,7 @@ export default function PrompterView({
       return (
         <div 
           key={i} 
-          id={`prompter-line-${i}`}
+          id={`prompter-line-${i}${idSuffix}`}
           data-line-idx={i}
           className={`mb-4 transition-all duration-300 rounded-xl px-3 -mx-3 ${
             isCurrentSpokenLine 
@@ -705,12 +764,13 @@ export default function PrompterView({
     if (!scrollRef.current) return;
     const { scrollTop, scrollHeight, clientHeight } = scrollRef.current;
     const maxScroll = Math.max(1, scrollHeight - clientHeight);
-    const currProgress = (scrollTop / maxScroll) * 100;
-    setProgress(Math.min(100, Math.max(0, currProgress)));
+    const currProgress = Math.min(100, Math.max(0, (scrollTop / maxScroll) * 100));
+    if (Math.abs(currProgress - progressRef.current) >= 0.1) setProgress(currProgress);
 
     const pixelsRemaining = maxScroll - scrollTop;
     const pxPerSec = (configRef.current.speed || 2) * 20;
-    setEstimatedRemainingSeconds(pxPerSec > 0 ? pixelsRemaining / pxPerSec : 0);
+    const remaining = pxPerSec > 0 ? pixelsRemaining / pxPerSec : 0;
+    if (Math.abs(remaining - remainingRef.current) >= 1) setEstimatedRemainingSeconds(remaining);
   }, []);
 
   // Smooth Scroll Engine with Voice Follow Speech Rhythm & Cadence Control
@@ -719,7 +779,7 @@ export default function PrompterView({
       const delta = Math.min(100, time - lastTimeRef.current);
       const isVoiceActive = isVoiceFollowActiveRef.current;
       const voiceTarget = voiceTargetScrollRef.current;
-      const isSpeakingNow = isVoiceSpeakingRef.current || (performance.now() - lastVoiceTimeRef.current) < 1400;
+      const isSpeakingNow = !voiceSuspendedRef.current && (isVoiceSpeakingRef.current || (performance.now() - lastVoiceTimeRef.current) < 1400);
 
       if (isVoiceActive) {
         const currentScroll = scrollRef.current.scrollTop;
@@ -753,14 +813,15 @@ export default function PrompterView({
           const maxScroll = Math.max(0, scrollRef.current.scrollHeight - scrollRef.current.clientHeight);
           const nextScroll = Math.max(0, Math.min(maxScroll, currentScroll + scrollDelta));
           scrollRef.current.scrollTop = nextScroll;
-          voiceTargetScrollRef.current = nextScroll;
+          // Não sobrescreve voiceTargetScrollRef: ele é a âncora da palavra
+          // casada e a mola acima corrige em direção a ela a cada frame.
         } else {
           // Voice paused/silent: hold smoothly right at current position without drifting
         }
 
         updateScrollMetrics();
         const approxLine = calculateActiveLineFromScroll();
-        setActiveLineIndex(approxLine);
+        if (approxLine !== activeLineIndexRef.current) setActiveLineIndex(approxLine);
       } else if (isPlayingRef.current) {
         // Standard linear auto-scroll when Voice Follow is not driving
         const scrollAmount = (configRef.current.speed * 20) * (delta / 1000);
@@ -768,7 +829,7 @@ export default function PrompterView({
         updateScrollMetrics();
 
         const approxLine = calculateActiveLineFromScroll();
-        setActiveLineIndex(approxLine);
+        if (approxLine !== activeLineIndexRef.current) setActiveLineIndex(approxLine);
       }
     }
 
@@ -794,8 +855,12 @@ export default function PrompterView({
     if (scrollRef.current) {
       updateScrollMetrics();
       const currentLine = calculateActiveLineFromScroll();
-      setActiveLineIndex(currentLine);
-      if (isVoiceFollowActiveRef.current) {
+      if (currentLine !== activeLineIndexRef.current) setActiveLineIndex(currentLine);
+      // onScroll também dispara no scroll programático (animação/pulo):
+      // só sincroniza a palavra em arrasto manual com a voz em silêncio,
+      // senão a posição casada voltava ao início da linha a cada frame.
+      const isProgrammatic = Date.now() < programmaticScrollUntilRef.current;
+      if (isVoiceFollowActiveRef.current && !isVoiceSpeakingRef.current && !isProgrammatic) {
         voiceTargetScrollRef.current = scrollRef.current.scrollTop;
         const lineToken = tokenized.lines[currentLine];
         if (lineToken && lineToken.words.length > 0) {
@@ -809,6 +874,7 @@ export default function PrompterView({
 
   // Jump to specific line (used by Voice Follow, Escaleta, and Remote)
   const jumpToLine = useCallback((targetLine: number) => {
+    programmaticScrollUntilRef.current = Date.now() + 800;
     setActiveLineIndex(targetLine);
     const lineToken = tokenized.lines[targetLine];
     if (lineToken && lineToken.words.length > 0) {
@@ -844,12 +910,16 @@ export default function PrompterView({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) return;
+      if ((e.target as HTMLElement)?.isContentEditable) return;
+      // Com modal aberto, atalhos do prompter não disparam por trás dele
+      if (anyModalOpenRef.current) return;
 
       const code = e.code;
 
-      // Play / Pause check
+      // Play / Pause check (segurar a tecla não alterna repetidamente)
       if (bindings.playPause?.includes(code)) {
+        if (e.repeat) return;
         e.preventDefault();
         triggerTogglePlay();
         return;
@@ -871,6 +941,7 @@ export default function PrompterView({
 
       // Restart check
       if (bindings.restart?.includes(code)) {
+        if (e.repeat) return;
         e.preventDefault();
         if (scrollRef.current) scrollRef.current.scrollTop = 0;
         return;
@@ -925,7 +996,7 @@ export default function PrompterView({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [config, isPlaying, onClose, onUpdateConfig, bookmarks]);
+  }, [config.customKeyBindings, config.speed, config.fontSize, onClose, onUpdateConfig, triggerTogglePlay]);
 
   // Bluetooth Gamepad / Foot Pedal Poller with Custom Button Mapping
   useEffect(() => {
@@ -939,45 +1010,35 @@ export default function PrompterView({
     const speedUpBtnIdx = bindings.pedalSpeedUpButton ?? 12;
     const speedDownBtnIdx = bindings.pedalSpeedDownButton ?? 13;
 
-    let gamepadInterval: NodeJS.Timeout | null = null;
-    let lastButtonState = false;
-    let lastSpeedUpState = false;
-    let lastSpeedDownState = false;
+    // Estado por aparelho+botão: segurar o pedal não redispara quando a
+    // config muda nem quando um segundo gamepad entra na lista.
+    const prevPressed = new Map<string, boolean>();
+    const wasPressed = (key: string, pressed: boolean) => {
+      const prev = prevPressed.get(key) ?? false;
+      prevPressed.set(key, pressed);
+      return pressed && !prev;
+    };
 
-    gamepadInterval = setInterval(() => {
-      if (typeof navigator !== 'undefined' && navigator.getGamepads) {
-        const gamepads = navigator.getGamepads();
-        for (const gp of gamepads) {
-          if (gp && gp.buttons) {
-            // Mapped Pedal Play/Pause Button (default 0)
-            const isPlayPressed = !!gp.buttons[playBtnIdx]?.pressed;
-            if (isPlayPressed && !lastButtonState) {
-              triggerTogglePlay();
-            }
-            lastButtonState = isPlayPressed;
-
-            // Mapped Speed Up Button (default 12 / D-Pad Up)
-            const isSpeedUpPressed = !!gp.buttons[speedUpBtnIdx]?.pressed;
-            if (isSpeedUpPressed && !lastSpeedUpState) {
-              onUpdateConfig({ speed: Math.min(10, Math.round((config.speed + 0.5) * 10) / 10) });
-            }
-            lastSpeedUpState = isSpeedUpPressed;
-
-            // Mapped Speed Down Button (default 13 / D-Pad Down)
-            const isSpeedDownPressed = !!gp.buttons[speedDownBtnIdx]?.pressed;
-            if (isSpeedDownPressed && !lastSpeedDownState) {
-              onUpdateConfig({ speed: Math.max(0.5, Math.round((config.speed - 0.5) * 10) / 10) });
-            }
-            lastSpeedDownState = isSpeedDownPressed;
-          }
+    const gamepadInterval = setInterval(() => {
+      if (typeof navigator === 'undefined' || !navigator.getGamepads) return;
+      const gamepads = navigator.getGamepads();
+      for (let i = 0; i < gamepads.length; i++) {
+        const gp = gamepads[i];
+        if (!gp || !gp.buttons) continue;
+        if (wasPressed(`${i}:${playBtnIdx}`, !!gp.buttons[playBtnIdx]?.pressed)) {
+          triggerTogglePlay();
+        }
+        if (wasPressed(`${i}:${speedUpBtnIdx}`, !!gp.buttons[speedUpBtnIdx]?.pressed)) {
+          onUpdateConfigRef.current({ speed: Math.min(10, Math.round((configRef.current.speed + 0.5) * 10) / 10) });
+        }
+        if (wasPressed(`${i}:${speedDownBtnIdx}`, !!gp.buttons[speedDownBtnIdx]?.pressed)) {
+          onUpdateConfigRef.current({ speed: Math.max(0.5, Math.round((configRef.current.speed - 0.5) * 10) / 10) });
         }
       }
     }, 120);
 
-    return () => {
-      if (gamepadInterval) clearInterval(gamepadInterval);
-    };
-  }, [config, isPlaying]);
+    return () => clearInterval(gamepadInterval);
+  }, [config.pedalShortcutsEnabled, config.customKeyBindings, triggerTogglePlay]);
 
   const formatRemainingTime = () => {
     return formatTime(estimatedRemainingSeconds);
@@ -996,8 +1057,8 @@ export default function PrompterView({
       <CameraRecorder
         isEnabled={isCameraActive}
         opacity={cameraOpacity}
-        onToggleEnabled={(enabled) => setIsCameraActive(enabled)}
-        onChangeOpacity={(op) => setCameraOpacity(op)}
+        onToggleEnabled={(enabled) => { setIsCameraActive(enabled); onUpdateConfig({ cameraEnabled: enabled }); }}
+        onChangeOpacity={(op) => { setCameraOpacity(op); onUpdateConfig({ cameraOpacity: op }); }}
         isVoiceFollowActive={isVoiceFollowActive}
         onRecordingChange={(recording) => {
           setIsCameraRecording(recording);
@@ -1108,7 +1169,7 @@ export default function PrompterView({
           ) : (
             <div className="flex gap-16">
               <div className="flex-1 whitespace-pre-wrap">{renderContent(script.content)}</div>
-              <div className="flex-1 whitespace-pre-wrap border-l border-gray-800/50 pl-16 opacity-80">{renderContent(script.content)}</div>
+              <div className="flex-1 whitespace-pre-wrap border-l border-gray-800/50 pl-16 opacity-80">{renderContent(script.content, '-dup')}</div>
             </div>
           )}
         </div>
@@ -1187,6 +1248,7 @@ export default function PrompterView({
           onComplete={() => {
             setShowCountdown(false);
             setIsPlaying(true);
+            syncStateToRemote({ isPlaying: true });
           }}
           onCancel={() => setShowCountdown(false)}
         />
@@ -1241,13 +1303,21 @@ export default function PrompterView({
         onUpdateConfig={onUpdateConfig} 
         isPlaying={isPlaying} 
         onTogglePlay={triggerTogglePlay}
-        onReset={() => { if (scrollRef.current) scrollRef.current.scrollTop = 0; }}
+        onReset={() => {
+          programmaticScrollUntilRef.current = Date.now() + 600;
+          if (scrollRef.current) scrollRef.current.scrollTop = 0;
+          setProgress(0);
+          setActiveLineIndex(0);
+          setActiveWordIndex(0);
+          setActiveTrecho({ startIdx: 0, endIdx: 0 });
+          voiceTargetScrollRef.current = 0;
+        }}
         onClose={onClose}
         onOpenRemotePair={() => setIsRemoteModalOpen(true)}
         controllersCount={controllersCount}
         onOpenEscaleta={() => setIsEscaletaOpen(true)}
         blocksCount={blocks.length}
-        onToggleCamera={() => setIsCameraActive(!isCameraActive)}
+        onToggleCamera={() => { const next = !isCameraActiveRef.current; setIsCameraActive(next); onUpdateConfig({ cameraEnabled: next }); }}
         isCameraActive={isCameraActive}
         onToggleVoiceFollow={() => {
           const next = !isVoiceFollowActive;
@@ -1259,6 +1329,8 @@ export default function PrompterView({
         onOpenInstallGuide={() => setIsInstallGuideOpen(true)}
         isPWAInstalled={pwaState.isInstalled}
         onOpenBluetoothVerifier={() => setIsBluetoothVerifierOpen(true)}
+        scriptContent={script.content}
+        scriptTitle={script.title}
         isBluetoothConnected={connectedMobileDevices.some(d => d.bluetoothConnected)}
         hasMobileConnected={controllersCount > 0 || connectedMobileDevices.length > 0}
       />

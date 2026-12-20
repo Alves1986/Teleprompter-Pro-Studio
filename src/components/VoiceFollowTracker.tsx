@@ -17,10 +17,10 @@ import {
   tokenizeScript,
   ScriptWordToken,
   ScriptLineToken,
-  normalizeVoiceText, 
-  PORTUGUESE_STOP_WORDS, 
-  fuzzyWordMatch, 
-  playAudioBeep 
+  normalizeVoiceText,
+  playAudioBeep,
+  findBestTrechoMatch as findBestTrechoMatchPure,
+  parseVoiceCommand
 } from '../utils';
 
 export interface VoiceProgressData {
@@ -79,7 +79,8 @@ export default function VoiceFollowTracker({
 
   const recognitionRef = useRef<any>(null);
   const currentWordIdxRef = useRef<number>(currentWordIndex);
-  currentWordIdxRef.current = currentWordIndex;
+  const prevCurrentWordIndexRef = useRef<number>(currentWordIndex);
+  const lastRecognitionInitRef = useRef<number>(0);
 
   const currentLineIndexRef = useRef<number>(currentLineIndex);
   currentLineIndexRef.current = currentLineIndex;
@@ -101,6 +102,8 @@ export default function VoiceFollowTracker({
 
   const onVoiceProgressRef = useRef(onVoiceProgress);
   onVoiceProgressRef.current = onVoiceProgress;
+  const onToggleVoiceRef = useRef(onToggleVoice);
+  onToggleVoiceRef.current = onToggleVoice;
   const onVoiceCommandRef = useRef(onVoiceCommand);
   onVoiceCommandRef.current = onVoiceCommand;
 
@@ -116,9 +119,13 @@ export default function VoiceFollowTracker({
     setIsCamRecordingInternal(isCameraRecording);
   }, [isCameraRecording]);
 
-  // Keep internal word/line match in sync when external index jumps significantly (e.g. user dragged scroll)
+  // Adota a posição externa apenas quando ela muda de fora (scroll manual,
+  // pulo de bloco, reiniciar). Não sobrescreve o match da voz a cada render.
   useEffect(() => {
-    if (typeof currentWordIndex === 'number' && Math.abs(currentWordIndex - currentWordIdxRef.current) > 5) {
+    if (typeof currentWordIndex !== 'number') return;
+    const externalChange = currentWordIndex !== prevCurrentWordIndexRef.current;
+    prevCurrentWordIndexRef.current = currentWordIndex;
+    if (externalChange && currentWordIndex !== currentWordIdxRef.current) {
       currentWordIdxRef.current = currentWordIndex;
       setActiveMatchedWord(currentWordIndex);
       if (allWordsRef.current[currentWordIndex]) {
@@ -127,71 +134,33 @@ export default function VoiceFollowTracker({
     }
   }, [currentWordIndex]);
 
+  // Roteiro trocou: permite repetir a mesma frase e zera cadência
+  useEffect(() => {
+    lastProcessedSpokenRef.current = '';
+    cadenceHistoryRef.current = [];
+  }, [scriptContent]);
+
   // Direct Voice Commands Parser (pausar, continuar, mais rápido, mais devagar, reiniciar)
   const checkVoiceCommands = useCallback((spokenText: string): boolean => {
     if (!spokenText || !onVoiceCommandRef.current) return false;
-    const clean = normalizeVoiceText(spokenText);
+    const detectedCmd = parseVoiceCommand(spokenText);
+    if (!detectedCmd) return false;
 
-    let detectedCmd: VoiceActionCommand | null = null;
-    let label = '';
-
-    if (
-      clean.includes('pausar') || 
-      clean.includes('pausa') || 
-      clean.includes('parar teleprompter') || 
-      clean.includes('parar texto') ||
-      clean === 'parar' ||
-      clean.includes('espera um pouco')
-    ) {
-      detectedCmd = 'pause';
-      label = 'Pausar Leitura ⏸️';
-    } else if (
-      clean.includes('continuar') || 
-      clean.includes('prosseguir') || 
-      clean.includes('rolar texto') || 
-      clean.includes('play') ||
-      clean.includes('iniciar leitura') ||
-      clean === 'rolar'
-    ) {
-      detectedCmd = 'play';
-      label = 'Continuar Leitura ▶️';
-    } else if (
-      clean.includes('mais rapido') || 
-      clean.includes('acelerar') || 
-      clean.includes('aumentar velocidade')
-    ) {
-      detectedCmd = 'speed_up';
-      label = 'Mais Rápido ⏩';
-    } else if (
-      clean.includes('mais devagar') || 
-      clean.includes('desacelerar') || 
-      clean.includes('diminuir velocidade') ||
-      clean.includes('mais lento')
-    ) {
-      detectedCmd = 'speed_down';
-      label = 'Mais Devagar ⏪';
-    } else if (
-      clean.includes('reiniciar') || 
-      clean.includes('voltar ao inicio') || 
-      clean.includes('do comeco') ||
-      clean.includes('recomecar')
-    ) {
-      detectedCmd = 'restart';
-      label = 'Reiniciar do Início 🔄';
-    }
-
-    if (detectedCmd) {
-      playAudioBeep(750, 100);
-      onVoiceCommandRef.current(detectedCmd);
-      setActiveVoiceCommand(label);
-      if (commandFeedbackTimerRef.current) clearTimeout(commandFeedbackTimerRef.current);
-      commandFeedbackTimerRef.current = setTimeout(() => {
-        setActiveVoiceCommand(null);
-      }, 2500);
-      return true;
-    }
-
-    return false;
+    const labels: Record<string, string> = {
+      pause: 'Pausar Leitura ⏸️',
+      play: 'Continuar Leitura ▶️',
+      speed_up: 'Mais Rápido ⏩',
+      speed_down: 'Mais Devagar ⏪',
+      restart: 'Reiniciar do Início 🔄'
+    };
+    playAudioBeep(750, 100);
+    onVoiceCommandRef.current(detectedCmd);
+    setActiveVoiceCommand(labels[detectedCmd]);
+    if (commandFeedbackTimerRef.current) clearTimeout(commandFeedbackTimerRef.current);
+    commandFeedbackTimerRef.current = setTimeout(() => {
+      setActiveVoiceCommand(null);
+    }, 2500);
+    return true;
   }, []);
 
   /**
@@ -199,107 +168,54 @@ export default function VoiceFollowTracker({
    * Compares candidate word windows with fuzzy Portuguese phonetic and inflection matching.
    */
   const findBestTrechoMatch = useCallback((
-    spokenTokens: string[], 
-    searchStart: number, 
+    spokenTokens: string[],
+    searchStart: number,
     searchEnd: number
-  ): { score: number; startIdx: number; endIdx: number; matchedWords: number } => {
-    const allWords = allWordsRef.current;
-    if (allWords.length === 0 || spokenTokens.length === 0) {
-      return { score: 0, startIdx: -1, endIdx: -1, matchedWords: 0 };
-    }
+  ) => findBestTrechoMatchPure(
+    allWordsRef.current,
+    spokenTokens,
+    searchStart,
+    searchEnd,
+    currentWordIdxRef.current
+  ), []);
 
-    const startBound = Math.max(0, searchStart);
-    const endBound = Math.min(allWords.length - 1, searchEnd);
-
-    let bestScore = 0;
-    let bestStart = -1;
-    let bestEnd = -1;
-    let bestMatchedWords = 0;
-
-    // Slide candidate window across script words
-    for (let candidateStart = startBound; candidateStart <= endBound; candidateStart++) {
-      let currentScore = 0;
-      let consecutive = 0;
-      let matchedCount = 0;
-      let lastMatchedScriptPos = -1;
-      let firstMatchedScriptPos = -1;
-
-      // Try matching spoken tokens in order
-      let scriptScanPos = candidateStart;
-      for (let s = 0; s < spokenTokens.length; s++) {
-        const sw = spokenTokens[s];
-        if (sw.length < 2) continue;
-        const isStopWord = PORTUGUESE_STOP_WORDS.has(sw);
-
-        // Search in a narrow forward window of 4 script words from current scan
-        let foundWordPos = -1;
-        let wordScore = 0;
-        const lookahead = Math.min(allWords.length - 1, scriptScanPos + 4);
-
-        for (let p = scriptScanPos; p <= lookahead; p++) {
-          const tw = allWords[p].normalizedWord;
-          const match = fuzzyWordMatch(sw, tw);
-          if (match.matches) {
-            foundWordPos = p;
-            wordScore = match.score;
-            break;
-          }
-        }
-
-        if (foundWordPos !== -1) {
-          matchedCount++;
-          if (firstMatchedScriptPos === -1) firstMatchedScriptPos = foundWordPos;
-
-          const baseWeight = isStopWord ? 0.45 : 1.85;
-          currentScore += baseWeight * wordScore;
-
-          // Sequential consecutive word bonus (creates high confidence on multi-word phrases)
-          if (lastMatchedScriptPos !== -1 && (foundWordPos === lastMatchedScriptPos + 1)) {
-            consecutive++;
-            currentScore += 2.8 * consecutive;
-          } else {
-            consecutive = 0;
-          }
-
-          lastMatchedScriptPos = foundWordPos;
-          scriptScanPos = foundWordPos + 1;
-        }
-      }
-
-      // Add proximity priority: candidates closer to current reading position are favored
-      const distFromCurrent = Math.abs(candidateStart - currentWordIdxRef.current);
-      const proximityMultiplier = 1.0 + Math.max(0, (15 - distFromCurrent) * 0.04);
-      const finalScore = currentScore * proximityMultiplier;
-
-      if (finalScore > bestScore && matchedCount >= 1) {
-        bestScore = finalScore;
-        bestStart = firstMatchedScriptPos !== -1 ? firstMatchedScriptPos : candidateStart;
-        bestEnd = lastMatchedScriptPos !== -1 ? lastMatchedScriptPos : candidateStart;
-        bestMatchedWords = matchedCount;
-      }
-    }
-
-    return { 
-      score: bestScore, 
-      startIdx: bestStart, 
-      endIdx: bestEnd, 
-      matchedWords: bestMatchedWords 
-    };
-  }, []);
-
-  const processSpeech = useCallback((spokenRaw: string) => {
+  const processSpeech = useCallback((spokenRaw: string, latestChunk?: string) => {
     if (!spokenRaw) return;
     const normalizedSpoken = normalizeVoiceText(spokenRaw);
     if (!normalizedSpoken || normalizedSpoken === lastProcessedSpokenRef.current) return;
     lastProcessedSpokenRef.current = normalizedSpoken;
 
-    // Check voice direct action commands first
-    if (checkVoiceCommands(normalizedSpoken)) {
+    // Comando é checado só no trecho mais recente (frase curta isolada),
+    // não no acumulado da leitura.
+    if (checkVoiceCommands(latestChunk ?? spokenRaw)) {
       return;
     }
 
     const spokenTokens = normalizedSpoken.split(' ').filter(w => w.length > 0);
     if (spokenTokens.length === 0) return;
+
+    // Qualquer fala (mesmo sem match) adia o timer de silêncio
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = setTimeout(() => {
+        setIsSpeaking(false);
+        cadenceHistoryRef.current = [];
+        const currentLine = allWordsRef.current[currentWordIdxRef.current]?.lineIndex ?? 0;
+        onVoiceProgressRef.current({
+          lineIndex: currentLine,
+          wordFraction: 0.2,
+          isSpeaking: false,
+          transcript: '',
+          cadenceWpm: currentCadenceWpmRef.current,
+          cadenceRatio: 1.0,
+          cadenceQuality: 'normal',
+          matchedGlobalWordIndex: currentWordIdxRef.current,
+          trechoStartWordIndex: currentWordIdxRef.current,
+          trechoEndWordIndex: currentWordIdxRef.current,
+          activeSnippet: ''
+        });
+      }, 1400);
+    }
 
     const allWords = allWordsRef.current;
     if (allWords.length === 0) return;
@@ -317,16 +233,22 @@ export default function VoiceFollowTracker({
       }
     }
 
-    // 3. Global search: If reader jumped to another section
-    if (matchResult.score < 1.6) {
+    // 3. Global search: leitor pulou de seção — ou a janela local só casou
+    // uma palavra solta (ex.: "atenção" repetida) enquanto a frase inteira
+    // está em outra parte do roteiro.
+    const meaningfulTokens = spokenTokens.slice(-8).filter(t => t.length >= 2).length;
+    if (matchResult.score < 1.6 || matchResult.matchedWords < Math.min(3, meaningfulTokens)) {
       const globalResult = findBestTrechoMatch(spokenTokens.slice(-8), 0, allWords.length - 1);
-      if (globalResult.score >= 3.0) {
+      if (globalResult.score >= 3.0 && globalResult.matchedWords > matchResult.matchedWords) {
         matchResult = globalResult;
       }
     }
 
-    // Confident match found!
-    if (matchResult.endIdx !== -1 && matchResult.score >= 1.0) {
+    // Match confiante: limiar de score E cobertura — 1 palavra casada no
+    // meio de uma frase falada não pula o texto.
+    const meaningfulCount = spokenTokens.filter(t => t.length >= 2).length;
+    const hasCoverage = matchResult.matchedWords >= 2 || meaningfulCount <= 1;
+    if (matchResult.endIdx !== -1 && matchResult.score >= 1.4 && hasCoverage) {
       const matchedEndWordIdx = matchResult.endIdx;
       const matchedStartWordIdx = matchResult.startIdx;
       const matchedWord = allWords[matchedEndWordIdx];
@@ -407,8 +329,9 @@ export default function VoiceFollowTracker({
       silenceTimerRef.current = setTimeout(() => {
         setIsSpeaking(false);
         cadenceHistoryRef.current = [];
+        const currentLine = allWordsRef.current[currentWordIdxRef.current]?.lineIndex ?? lineIndex;
         onVoiceProgressRef.current({
-          lineIndex: lineIndex,
+          lineIndex: currentLine,
           wordFraction,
           isSpeaking: false,
           transcript: '',
@@ -443,13 +366,18 @@ export default function VoiceFollowTracker({
 
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
+      // Mantém o painel visível com o motivo (desligar escondia o erro)
       setErrorMsg('Reconhecimento de voz não suportado neste navegador. Use Chrome, Edge ou Safari.');
-      onToggleVoice(false);
+      return;
+    }
+    if (allWordsRef.current.length === 0) {
+      setErrorMsg('Roteiro sem palavras para acompanhar. Adicione texto ao roteiro.');
       return;
     }
 
     const initRecognition = () => {
       if (isStoppingRef.current || !isEnabledRef.current) return;
+      lastRecognitionInitRef.current = Date.now();
 
       try {
         if (recognitionRef.current) {
@@ -480,9 +408,12 @@ export default function VoiceFollowTracker({
           }
           console.warn('Speech recognition status:', err);
 
-          if (err === 'not-allowed') {
-            setErrorMsg('Permissão de microfone negada. Clique no cadeado do navegador para permitir.');
-            onToggleVoice(false);
+          if (err === 'not-allowed' || err === 'service-not-allowed' || err === 'language-not-supported') {
+            // Fatal: para de tentar e mantém o erro visível no painel
+            isStoppingRef.current = true;
+            setErrorMsg(err === 'not-allowed'
+              ? 'Permissão de microfone negada. Clique no cadeado do navegador para permitir.'
+              : 'Serviço de reconhecimento de voz indisponível neste navegador.');
           } else if (err === 'audio-capture') {
             setErrorMsg('Sincronizando áudio...');
             scheduleRestart(400);
@@ -514,7 +445,8 @@ export default function VoiceFollowTracker({
 
           const trimmed = combinedPhrase.trim();
           if (trimmed) {
-            processSpeech(trimmed);
+            const latest = event.results[event.results.length - 1][0].transcript;
+            processSpeech(trimmed, latest);
           }
         };
 
@@ -538,7 +470,10 @@ export default function VoiceFollowTracker({
 
     // Keep recognition active
     const watchdog = setInterval(() => {
-      if (isEnabledRef.current && !isStoppingRef.current && !isListeningRef.current) {
+      if (
+        isEnabledRef.current && !isStoppingRef.current && !isListeningRef.current &&
+        Date.now() - lastRecognitionInitRef.current > 4000
+      ) {
         initRecognition();
       }
     }, 2500);
@@ -580,7 +515,7 @@ export default function VoiceFollowTracker({
       }
       stopListening();
     };
-  }, [isEnabled, onToggleVoice, processSpeech]);
+  }, [isEnabled, processSpeech, scriptContent]);
 
   const stopListening = () => {
     isStoppingRef.current = true;
@@ -611,28 +546,50 @@ export default function VoiceFollowTracker({
 
     try {
       if (recognitionRef.current) {
+        recognitionRef.current.onstart = null;
+        recognitionRef.current.onend = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onresult = null;
         try { recognitionRef.current.abort(); } catch {}
         recognitionRef.current = null;
       }
+      lastRecognitionInitRef.current = Date.now();
       const recognition = new SpeechRecognition();
       recognition.lang = 'pt-BR';
       recognition.continuous = true;
       recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
       recognition.onstart = () => {
         setIsListening(true);
         isListeningRef.current = true;
+        setErrorMsg(null);
+      };
+      recognition.onend = () => {
+        setIsListening(false);
+        isListeningRef.current = false;
+      };
+      recognition.onerror = (event: any) => {
+        if (event.error === 'not-allowed') {
+          setErrorMsg('Permissão de microfone negada. Clique no cadeado do navegador para permitir.');
+          onToggleVoiceRef.current(false);
+        }
+        setIsListening(false);
+        isListeningRef.current = false;
       };
       recognition.onresult = (event: any) => {
         let chunk = '';
         for (let i = Math.max(0, event.results.length - 3); i < event.results.length; ++i) {
           chunk += event.results[i][0].transcript + ' ';
         }
-        processSpeech(chunk.trim());
+        const latest = event.results[event.results.length - 1][0].transcript;
+        processSpeech(chunk.trim(), latest);
       };
       recognition.start();
       recognitionRef.current = recognition;
     } catch (err) {
       console.warn('Manual restart err:', err);
+      setIsListening(false);
+      isListeningRef.current = false;
     }
   };
 
@@ -774,7 +731,7 @@ export default function VoiceFollowTracker({
 
           {/* Toggle / Disable Voice Follow */}
           <button
-            onClick={() => onToggleVoice(false)}
+            onClick={() => onToggleVoiceRef.current(false)}
             className="p-1.5 hover:bg-gray-800 text-gray-400 hover:text-white rounded-lg transition-colors"
             title="Desativar acompanhamento por voz"
           >

@@ -34,6 +34,10 @@ export default function CameraRecorder({
   const [isMirrored, setIsMirrored] = useState(true);
 
   const durationTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const isRecordingRef = useRef(false);
+  const isStartingRecordingRef = useRef(false);
+  const cameraGenerationRef = useRef(0);
+  const recordedMimeRef = useRef('video/webm');
 
   // Start / Stop Camera Stream
   useEffect(() => {
@@ -45,11 +49,23 @@ export default function CameraRecorder({
     return () => {
       stopCamera();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isEnabled]);
 
+  // Revoga o blob ao desmontar
+  useEffect(() => {
+    return () => {
+      if (recordedVideoUrl) URL.revokeObjectURL(recordedVideoUrl);
+    };
+  }, [recordedVideoUrl]);
+
   const startCamera = async () => {
+    const generation = ++cameraGenerationRef.current;
     setCameraError(null);
     try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('unsupported');
+      }
       // audio: false is essential so camera display never locks the microphone,
       // allowing Speech Recognition / Voice Follow to stay 100% active and responsive!
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -60,6 +76,12 @@ export default function CameraRecorder({
         },
         audio: false
       });
+      // Desligou/saiu enquanto o prompt de permissão estava aberto:
+      // não deixa a câmera acesa sem UI.
+      if (generation !== cameraGenerationRef.current) {
+        stream.getTracks().forEach(t => t.stop());
+        return;
+      }
       mediaStreamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
@@ -68,14 +90,24 @@ export default function CameraRecorder({
         window.dispatchEvent(new CustomEvent('camera_stream_toggled', { detail: { active: true } }));
       }
     } catch (err: any) {
+      if (generation !== cameraGenerationRef.current) return;
       console.error('Camera access error:', err);
-      setCameraError('Permissão da câmera não concedida no navegador.');
-      onToggleEnabled(false);
+      // Mantém o HUD visível com o erro (antes desligava e o erro sumia junto)
+      setCameraError(
+        err?.message === 'unsupported'
+          ? 'Câmera não suportada neste navegador/contexto (requer HTTPS).'
+          : 'Permissão da câmera não concedida no navegador.'
+      );
     }
   };
 
   const stopCamera = () => {
-    if (mediaRecorderRef.current && isRecording) {
+    cameraGenerationRef.current++;
+    if (durationTimerRef.current) {
+      clearInterval(durationTimerRef.current);
+      durationTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && isRecordingRef.current) {
       stopRecording();
     }
     if (mediaStreamRef.current) {
@@ -95,9 +127,13 @@ export default function CameraRecorder({
   };
 
   const startRecording = async () => {
-    if (!mediaStreamRef.current) return;
+    if (!mediaStreamRef.current || isRecordingRef.current || isStartingRecordingRef.current) return;
+    isStartingRecordingRef.current = true;
     recordedChunksRef.current = [];
-    setRecordedVideoUrl(null);
+    setRecordedVideoUrl(prev => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
     setRecordDuration(0);
 
     try {
@@ -124,13 +160,11 @@ export default function CameraRecorder({
         }
       }
 
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
-        ? 'video/webm;codecs=vp9,opus'
-        : MediaRecorder.isTypeSupported('video/mp4')
-        ? 'video/mp4'
-        : 'video/webm';
-
-      const recorder = new MediaRecorder(recordingStream, { mimeType });
+      const mimeType = ['video/webm;codecs=vp9,opus', 'video/webm', 'video/mp4']
+        .find(m => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m));
+      const recorder = new MediaRecorder(recordingStream, mimeType ? { mimeType } : undefined);
+      recordedMimeRef.current = recorder.mimeType || mimeType || 'video/webm';
+      const audioStreamForThisTake = audioRecordStreamRef.current;
       
       recorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) {
@@ -139,7 +173,7 @@ export default function CameraRecorder({
       };
 
       recorder.onstop = () => {
-        const blob = new Blob(recordedChunksRef.current, { type: mimeType });
+        const blob = new Blob(recordedChunksRef.current, { type: recordedMimeRef.current });
         const url = URL.createObjectURL(blob);
         setRecordedVideoUrl(url);
 
@@ -150,15 +184,19 @@ export default function CameraRecorder({
 
         // Brief delay before stopping audio tracks to prevent sudden hardware cutoff in SpeechRecognition
         setTimeout(() => {
-          if (audioRecordStreamRef.current) {
-            audioRecordStreamRef.current.getTracks().forEach(t => t.stop());
-            audioRecordStreamRef.current = null;
+          // Para só o áudio DESTE take (não o de uma gravação nova)
+          if (audioStreamForThisTake) {
+            audioStreamForThisTake.getTracks().forEach(t => t.stop());
+            if (audioRecordStreamRef.current === audioStreamForThisTake) {
+              audioRecordStreamRef.current = null;
+            }
           }
         }, 150);
       };
 
       recorder.start(1000);
       mediaRecorderRef.current = recorder;
+      isRecordingRef.current = true;
       setIsRecording(true);
       setIsPaused(false);
 
@@ -177,22 +215,33 @@ export default function CameraRecorder({
     } catch (err) {
       console.error('Error starting MediaRecorder:', err);
       setCameraError('Não foi possível inicializar a gravação de vídeo.');
+      if (audioRecordStreamRef.current) {
+        audioRecordStreamRef.current.getTracks().forEach(t => t.stop());
+        audioRecordStreamRef.current = null;
+      }
+    } finally {
+      isStartingRecordingRef.current = false;
     }
   };
 
   const pauseRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
-      if (isPaused) {
-        mediaRecorderRef.current.resume();
+    const recorder = mediaRecorderRef.current;
+    if (!recorder || !isRecordingRef.current) return;
+    try {
+      if (isPaused && recorder.state === 'paused') {
+        recorder.resume();
         setIsPaused(false);
+        if (durationTimerRef.current) clearInterval(durationTimerRef.current);
         durationTimerRef.current = setInterval(() => {
           setRecordDuration(prev => prev + 1);
         }, 1000);
-      } else {
-        mediaRecorderRef.current.pause();
+      } else if (!isPaused && recorder.state === 'recording') {
+        recorder.pause();
         setIsPaused(true);
         if (durationTimerRef.current) clearInterval(durationTimerRef.current);
       }
+    } catch (err) {
+      console.warn('Pause/resume recording error:', err);
     }
   };
 
@@ -201,6 +250,7 @@ export default function CameraRecorder({
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     }
+    isRecordingRef.current = false;
     setIsRecording(false);
     setIsPaused(false);
     onRecordingChange?.(false);
@@ -213,7 +263,8 @@ export default function CameraRecorder({
     if (!recordedVideoUrl) return;
     const a = document.createElement('a');
     a.href = recordedVideoUrl;
-    a.download = `teleprompter-take-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.webm`;
+    const ext = recordedMimeRef.current.includes('mp4') ? 'mp4' : 'webm';
+    a.download = `teleprompter-take-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.${ext}`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -248,7 +299,7 @@ export default function CameraRecorder({
               <span>{cameraError}</span>
             </div>
           )}
-          <div className="bg-[#0A0A0F]/90 backdrop-blur-md border border-gray-800 rounded-xl p-2.5 shadow-2xl flex items-center gap-3 text-white text-xs">
+          <div className="bg-[#0A0A0F]/90 backdrop-blur-md border border-gray-800 rounded-xl p-2.5 shadow-2xl flex flex-wrap items-center gap-2 sm:gap-3 text-white text-xs max-w-[calc(100vw-2rem)]">
             {/* Recording status */}
             {isRecording ? (
               <div className="flex items-center gap-2 pr-2 border-r border-gray-700">
@@ -365,6 +416,7 @@ export default function CameraRecorder({
               <button
                 onClick={() => setRecordedVideoUrl(null)}
                 className="text-gray-400 hover:text-white p-1 rounded-lg"
+                title="Fechar"
               >
                 <X size={18} />
               </button>
@@ -386,7 +438,7 @@ export default function CameraRecorder({
                 className="flex-1 flex items-center justify-center gap-2 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-colors shadow-lg"
               >
                 <Download size={16} />
-                Baixar Gravação (.webm)
+                Baixar Gravação
               </button>
             </div>
           </div>

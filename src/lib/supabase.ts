@@ -20,140 +20,105 @@ if (!isConfigured) {
   console.warn('Teleprompter Pro: Supabase não está configurado. Por favor, adicione VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY no menu de Secrets.');
 }
 
+const SCRIPTS_KEY = 'tp_scripts_local';
+
+// Lê a biblioteca sem destruir nada: JSON corrompido retorna null e quem
+// chama NÃO escreve por cima (antes, upsert/delete tratavam como [] e
+// apagavam a biblioteca inteira).
+const readStoredScripts = (): any[] | null => {
+  try {
+    const saved = localStorage.getItem(SCRIPTS_KEY);
+    if (!saved) return [];
+    const parsed = JSON.parse(saved);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (err) {
+    console.error('Erro ao ler scripts do localStorage:', err);
+    return null;
+  }
+};
+
+const writeStoredScripts = (scripts: any[]) => {
+  try {
+    localStorage.setItem(SCRIPTS_KEY, JSON.stringify(scripts));
+  } catch (err) {
+    // Quota cheia / storage bloqueado: avisa quem chamou em vez de fingir que salvou
+    throw new Error('Não foi possível salvar no aparelho (armazenamento cheio ou bloqueado).');
+  }
+};
+
+const coerceScript = (s: any): SavedScript | null => {
+  if (!s || typeof s !== 'object') return null;
+  return {
+    ...s,
+    id: String(s.id || 'script-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7)),
+    title: typeof s.title === 'string' ? s.title : 'Sem Título',
+    content: typeof s.content === 'string' ? s.content : '',
+    lastModified: typeof s.lastModified === 'number' ? s.lastModified : Date.now()
+  };
+};
+
 export const scriptsApi = {
   async getAll(): Promise<SavedScript[]> {
-    const saved = localStorage.getItem('tp_scripts_local');
-    if (!saved) return [];
+    const parsed = readStoredScripts();
+    if (!parsed) return [];
 
-    try {
-      const parsed: any[] = JSON.parse(saved);
-      if (!Array.isArray(parsed)) return [];
-
-      // Auto-deduplicate scripts that have identical title and content (caused by previous auto-save bugs)
-      const seenKeys = new Set<string>();
-      const seenIds = new Set<string>();
-      const deduped: SavedScript[] = [];
-
-      // Sort by lastModified desc so we keep the newest version of any duplicate
-      const sorted = [...parsed].sort((a, b) => (b.lastModified || 0) - (a.lastModified || 0));
-
-      for (const s of sorted) {
-        if (!s || typeof s !== 'object') continue;
-        const contentKey = `${(s.title || '').trim()}:::${(s.content || '').trim()}`;
-        const idKey = s.id ? String(s.id) : null;
-
-        if (idKey && seenIds.has(idKey)) continue;
-        if (contentKey !== ':::' && seenKeys.has(contentKey)) continue;
-
-        if (idKey) seenIds.add(idKey);
-        if (contentKey !== ':::') seenKeys.add(contentKey);
-        deduped.push({
-          id: String(s.id || 'script-' + Date.now()),
-          title: s.title || 'Sem Título',
-          content: s.content || '',
-          lastModified: s.lastModified || Date.now()
-        });
-      }
-
-      // If duplicates were pruned, update localStorage immediately
-      if (deduped.length !== parsed.length) {
-        localStorage.setItem('tp_scripts_local', JSON.stringify(deduped));
-      }
-
-      return deduped;
-    } catch (err) {
-      console.error('Erro ao ler scripts do localStorage:', err);
-      return [];
+    // Deduplica só por ID (cópia intencional com mesmo título/conteúdo é
+    // roteiro legítimo e não some mais ao abrir a biblioteca).
+    const seenIds = new Set<string>();
+    const deduped: SavedScript[] = [];
+    const sorted = [...parsed].sort((a, b) => (b?.lastModified || 0) - (a?.lastModified || 0));
+    for (const raw of sorted) {
+      const script = coerceScript(raw);
+      if (!script || seenIds.has(script.id)) continue;
+      seenIds.add(script.id);
+      deduped.push(script);
     }
+
+    if (deduped.length !== parsed.length) {
+      try { writeStoredScripts(deduped); } catch { /* leitura não falha por escrita */ }
+    }
+    return deduped;
   },
 
   async upsert(script: any): Promise<SavedScript> {
-    const currentScriptsString = localStorage.getItem('tp_scripts_local');
-    let scripts: any[] = [];
-    if (currentScriptsString) {
-      try {
-        scripts = JSON.parse(currentScriptsString);
-        if (!Array.isArray(scripts)) scripts = [];
-      } catch {
-        scripts = [];
-      }
+    const scripts = readStoredScripts();
+    if (!scripts) {
+      throw new Error('Biblioteca local ilegível; nada foi sobrescrito.');
     }
-    
-    // Resolve stable ID: never use 'temp' as a persistent ID
-    let targetId: string = script.id && script.id !== 'temp' ? String(script.id) : '';
 
-    if (!targetId) {
-      // Check if a script with the exact same title & content already exists in library
-      const match = scripts.find(s => 
-        (s.title || '').trim() === (script.title || '').trim() &&
-        (s.content || '').trim() === (script.content || '').trim()
-      );
-
-      if (match && match.id) {
-        targetId = String(match.id);
-      } else {
-        targetId = 'script-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7);
-      }
-    }
+    const targetId: string = script.id && script.id !== 'temp'
+      ? String(script.id)
+      : 'script-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7);
 
     const newScriptObj: SavedScript = {
+      ...script,
       id: targetId,
-      title: script.title || 'Sem Título',
-      content: script.content || '',
+      title: typeof script.title === 'string' ? script.title : 'Sem Título',
+      content: typeof script.content === 'string' ? script.content : '',
       lastModified: Date.now()
     };
 
-    const index = scripts.findIndex(s => s.id === targetId);
+    const index = scripts.findIndex(s => s && String(s.id) === targetId);
     if (index >= 0) {
       scripts[index] = newScriptObj;
     } else {
-      // Also check if another record with identical content exists and overwrite it instead of duplicating
-      const duplicateIndex = scripts.findIndex(s => 
-        (s.title || '').trim() === (newScriptObj.title || '').trim() &&
-        (s.content || '').trim() === (newScriptObj.content || '').trim()
-      );
-
-      if (duplicateIndex >= 0) {
-        scripts[duplicateIndex] = newScriptObj;
-      } else {
-        scripts.unshift(newScriptObj);
-      }
+      scripts.unshift(newScriptObj);
     }
 
-    // Ensure no duplicate identical entries exist in storage
-    const seen = new Set<string>();
-    const cleaned: any[] = [];
-    for (const s of scripts) {
-      const key = `${s.id}:::${(s.title || '').trim()}:::${(s.content || '').trim()}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        cleaned.push(s);
-      }
-    }
-
-    localStorage.setItem('tp_scripts_local', JSON.stringify(cleaned));
+    writeStoredScripts(scripts);
     return newScriptObj;
   },
 
   async delete(id: string) {
-    const currentScriptsString = localStorage.getItem('tp_scripts_local');
-    let scripts: any[] = [];
-    if (currentScriptsString) {
-      try {
-        scripts = JSON.parse(currentScriptsString);
-        if (!Array.isArray(scripts)) scripts = [];
-      } catch {
-        scripts = [];
-      }
+    const scripts = readStoredScripts();
+    if (!scripts) {
+      throw new Error('Biblioteca local ilegível; nada foi apagado.');
     }
-    
-    const targetIdStr = String(id);
-    scripts = scripts.filter(s => s && String(s.id) !== targetIdStr);
-    localStorage.setItem('tp_scripts_local', JSON.stringify(scripts));
+    const remaining = scripts.filter(s => s && String(s.id) !== String(id));
+    writeStoredScripts(remaining);
   },
 
   async purgeDuplicates() {
     return this.getAll();
   }
 };
-

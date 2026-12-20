@@ -26,6 +26,10 @@ export default function QrScannerModal({ isOpen, onClose, onScanSuccess }: Props
 
   const scanAnimFrameRef = useRef<number | null>(null);
   const lastScanTimeRef = useRef<number>(0);
+  const streamRef = useRef<MediaStream | null>(null);
+  const foundTimersRef = useRef<NodeJS.Timeout[]>([]);
+  const foundRef = useRef(false);
+  const [retryCount, setRetryCount] = useState(0);
 
   // Play synthetic feedback beep on success
   const playSuccessBeep = () => {
@@ -42,6 +46,7 @@ export default function QrScannerModal({ isOpen, onClose, onScanSuccess }: Props
       gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.15);
       osc.connect(gain);
       gain.connect(ctx.destination);
+      osc.onended = () => { ctx.close().catch(() => {}); };
       osc.start();
       osc.stop(ctx.currentTime + 0.15);
     } catch {}
@@ -65,13 +70,14 @@ export default function QrScannerModal({ isOpen, onClose, onScanSuccess }: Props
           const videoDevs = devices.filter(d => d.kind === 'videoinput');
           setCameras(videoDevs);
           if (videoDevs.length > 0 && !selectedCameraId) {
-            // Prefer back/environment camera
-            const backCam = videoDevs.find(d => 
-              d.label.toLowerCase().includes('back') || 
-              d.label.toLowerCase().includes('trás') || 
+            // Antes da permissão os labels vêm vazios: só pré-seleciona se
+            // der para identificar a traseira; senão o facingMode decide.
+            const backCam = videoDevs.find(d =>
+              d.label.toLowerCase().includes('back') ||
+              d.label.toLowerCase().includes('trás') ||
               d.label.toLowerCase().includes('environment')
             );
-            setSelectedCameraId(backCam ? backCam.deviceId : videoDevs[0].deviceId);
+            if (backCam) setSelectedCameraId(backCam.deviceId);
           }
         })
         .catch(err => console.warn('Erro listando câmeras:', err));
@@ -88,6 +94,9 @@ export default function QrScannerModal({ isOpen, onClose, onScanSuccess }: Props
     setCameraError(null);
     setDetectedCode(null);
     setIsScanning(true);
+    setTorchAvailable(false);
+    setTorchOn(false);
+    foundRef.current = false;
 
     let active = true;
 
@@ -110,12 +119,26 @@ export default function QrScannerModal({ isOpen, onClose, onScanSuccess }: Props
           return;
         }
 
+        streamRef.current = mediaStream;
         setStream(mediaStream);
 
         if (videoRef.current) {
           videoRef.current.srcObject = mediaStream;
           videoRef.current.setAttribute('playsinline', 'true');
-          await videoRef.current.play();
+          // play() pode rejeitar (autoplay interrompido) sem a câmera ter falhado
+          await videoRef.current.play().catch(() => {});
+        }
+        if (!active) {
+          mediaStream.getTracks().forEach(t => t.stop());
+          if (streamRef.current === mediaStream) streamRef.current = null;
+          return;
+        }
+
+        // Com permissão concedida, relista câmeras (agora com labels)
+        if (navigator.mediaDevices.enumerateDevices) {
+          navigator.mediaDevices.enumerateDevices()
+            .then(devices => setCameras(devices.filter(d => d.kind === 'videoinput')))
+            .catch(() => {});
         }
 
         // Check torch support
@@ -144,22 +167,26 @@ export default function QrScannerModal({ isOpen, onClose, onScanSuccess }: Props
       active = false;
       stopCamera();
     };
-  }, [isOpen, selectedCameraId]);
+  }, [isOpen, selectedCameraId, retryCount]);
 
   const stopCamera = () => {
     if (scanAnimFrameRef.current) {
       cancelAnimationFrame(scanAnimFrameRef.current);
       scanAnimFrameRef.current = null;
     }
-    if (stream) {
-      stream.getTracks().forEach(t => t.stop());
-      setStream(null);
+    foundTimersRef.current.forEach(clearTimeout);
+    foundTimersRef.current = [];
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(t => t.stop());
+      streamRef.current = null;
     }
+    setStream(null);
+    setTorchOn(false);
   };
 
   const toggleTorch = async () => {
-    if (!stream) return;
-    const track = stream.getVideoTracks()[0];
+    if (!streamRef.current) return;
+    const track = streamRef.current.getVideoTracks()[0];
     if (!track) return;
 
     try {
@@ -198,8 +225,10 @@ export default function QrScannerModal({ isOpen, onClose, onScanSuccess }: Props
         if (now - lastScanTimeRef.current >= 80) {
           lastScanTimeRef.current = now;
 
-          const width = video.videoWidth;
-          const height = video.videoHeight;
+          // Reduz o frame: jsQR em resolução nativa a cada 80ms trava o celular
+          const scale = Math.min(1, 720 / Math.max(video.videoWidth, video.videoHeight));
+          const width = Math.round(video.videoWidth * scale);
+          const height = Math.round(video.videoHeight * scale);
 
           if (width > 0 && height > 0) {
             canvas.width = width;
@@ -239,43 +268,46 @@ export default function QrScannerModal({ isOpen, onClose, onScanSuccess }: Props
   }, [isOpen, stream, isScanning]);
 
   const onFoundCode = (roomCode: string) => {
+    if (foundRef.current) return;
+    foundRef.current = true;
     setIsScanning(false);
     setDetectedCode(roomCode);
     setConnectProgress(30);
     playSuccessBeep();
     triggerVibration();
 
-    setTimeout(() => {
-      setConnectProgress(65);
-    }, 180);
-
-    setTimeout(() => {
-      setConnectProgress(100);
-    }, 400);
-
-    // Smooth transition so user sees 100% confirmation
-    setTimeout(() => {
+    foundTimersRef.current.push(setTimeout(() => setConnectProgress(65), 180));
+    foundTimersRef.current.push(setTimeout(() => setConnectProgress(100), 400));
+    // Se o usuário fechar antes, stopCamera cancela estes timers e o
+    // pareamento não acontece pelas costas dele.
+    foundTimersRef.current.push(setTimeout(() => {
       stopCamera();
       onScanSuccess(roomCode);
       onClose();
-    }, 650);
+    }, 650));
   };
 
   // Handle image upload scanning (useful when camera is in use or user has a screenshot)
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = ''; // permite selecionar o mesmo arquivo de novo
     if (!file) return;
 
     const reader = new FileReader();
+    reader.onerror = () => setCameraError('Não foi possível ler o arquivo selecionado.');
     reader.onload = (event) => {
       const img = new Image();
+      img.onerror = () => setCameraError('O arquivo selecionado não é uma imagem válida.');
       img.onload = () => {
+        // Reduz fotos grandes: jsQR em 48MP trava o celular e estoura memória
+        const maxSide = 1600;
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
         const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (ctx) {
-          ctx.drawImage(img, 0, 0, img.width, img.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
           const imageData = ctx.getImageData(0, 0, img.width, img.height);
           const code = jsQR(imageData.data, imageData.width, imageData.height, {
             inversionAttempts: 'attemptBoth'
@@ -359,7 +391,7 @@ export default function QrScannerModal({ isOpen, onClose, onScanSuccess }: Props
                 <button
                   onClick={() => {
                     setCameraError(null);
-                    setSelectedCameraId(selectedCameraId);
+                    setRetryCount(c => c + 1);
                   }}
                   className="px-4 py-2 bg-gray-800 hover:bg-gray-700 text-xs font-semibold rounded-lg transition"
                 >

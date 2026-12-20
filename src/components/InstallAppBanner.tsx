@@ -11,14 +11,13 @@ interface Props {
 
 export default function InstallAppBanner({ pwaState, className = '', forceShow = false }: Props) {
   const [isDismissed, setIsDismissed] = useState<boolean>(() => {
-    if (typeof localStorage !== 'undefined') {
+    try {
       const local = localStorage.getItem('tp_install_banner_dismissed');
       if (local !== null) return local === 'true';
-    }
-    if (typeof sessionStorage !== 'undefined') {
       return sessionStorage.getItem('tp_install_banner_dismissed') === 'true';
+    } catch {
+      return false;
     }
-    return false;
   });
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const [justInstalled, setJustInstalled] = useState(false);
@@ -34,8 +33,9 @@ export default function InstallAppBanner({ pwaState, className = '', forceShow =
       if (success) {
         setJustInstalled(true);
         setTimeout(() => setJustInstalled(false), 4000);
-        return;
       }
+      // Dispensou o prompt nativo: não empurra o guia logo em seguida
+      return;
     }
     // For iOS Safari or browsers where prompt isn't directly invocable, open visual guide
     setIsGuideOpen(true);
@@ -43,22 +43,18 @@ export default function InstallAppBanner({ pwaState, className = '', forceShow =
 
   const handleDismiss = () => {
     setIsDismissed(true);
-    if (typeof localStorage !== 'undefined') {
+    try {
       localStorage.setItem('tp_install_banner_dismissed', 'true');
-    }
-    if (typeof sessionStorage !== 'undefined') {
       sessionStorage.setItem('tp_install_banner_dismissed', 'true');
-    }
+    } catch { /* storage bloqueado: só esconde nesta sessão */ }
   };
 
   const handleReopen = () => {
     setIsDismissed(false);
-    if (typeof localStorage !== 'undefined') {
+    try {
       localStorage.removeItem('tp_install_banner_dismissed');
-    }
-    if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem('tp_install_banner_dismissed');
-    }
+    } catch { /* idem */ }
   };
 
   // Device-specific copy

@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { ListOrdered, X, Clock, ChevronRight } from 'lucide-react';
 import { ScriptBlock } from '../types';
 import { formatTime } from '../utils';
@@ -17,6 +18,15 @@ export default function EscaletaDrawer({
   activeLineIndex = 0,
   onSelectBlock
 }: Props) {
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   return (
@@ -40,19 +50,25 @@ export default function EscaletaDrawer({
 
       {/* Block List */}
       <div className="flex-1 overflow-y-auto p-4 space-y-3">
+        {blocks.length === 0 && (
+          <p className="text-sm text-gray-400 text-center py-10">
+            Nenhum bloco neste roteiro. Use [BLOCO: Título] no texto para criar blocos.
+          </p>
+        )}
         {blocks.map((block, idx) => {
           const isActive = activeLineIndex >= block.lineIndex && (
             idx === blocks.length - 1 || activeLineIndex < blocks[idx + 1].lineIndex
           );
 
           return (
-            <div
+            <button
+              type="button"
               key={block.id}
               onClick={() => {
                 onSelectBlock(block);
                 onClose();
               }}
-              className={`p-3.5 rounded-xl border cursor-pointer transition-all duration-150 group ${
+              className={`w-full text-left p-3.5 rounded-xl border cursor-pointer transition-all duration-150 group ${
                 isActive
                   ? 'bg-amber-500/10 border-amber-500/80 ring-1 ring-amber-500/50'
                   : 'bg-[#141520] border-gray-800/80 hover:border-gray-600 hover:bg-[#1A1B2A]'
@@ -82,7 +98,7 @@ export default function EscaletaDrawer({
               <div className="mt-2 flex items-center justify-end text-[11px] text-amber-400/80 group-hover:text-amber-400 font-medium">
                 Pular para este bloco <ChevronRight size={13} className="ml-0.5" />
               </div>
-            </div>
+            </button>
           );
         })}
       </div>

@@ -1,7 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import QRCode from 'qrcode';
 import { X, Copy, Check, Smartphone, Users, ExternalLink, Camera, Radio } from 'lucide-react';
 import QrScannerModal from './QrScannerModal';
+import { extractRoomCode } from '../services/remoteService';
 
 interface Props {
   isOpen: boolean;
@@ -29,6 +30,13 @@ export default function RemotePairModal({
   const [customCode, setCustomCode] = useState(roomCode);
   const [isScannerOpen, setIsScannerOpen] = useState(false);
   const [justScannedCode, setJustScannedCode] = useState<string | null>(null);
+  const scanTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  const handleClose = () => {
+    if (scanTimerRef.current) clearTimeout(scanTimerRef.current);
+    setJustScannedCode(null);
+    onClose();
+  };
 
   useEffect(() => {
     setCustomCode(roomCode);
@@ -39,7 +47,7 @@ export default function RemotePairModal({
     : '';
 
   useEffect(() => {
-    if (remoteUrl) {
+    if (isOpen && remoteUrl) {
       QRCode.toDataURL(remoteUrl, {
         width: 320,
         margin: 1,
@@ -48,25 +56,41 @@ export default function RemotePairModal({
           light: '#ffffff'
         }
       })
-      .then(url => setQrDataUrl(url))
+      .then(url => {
+        // Descarta QR de sala anterior se o código já mudou
+        if (remoteUrl.includes(encodeURIComponent(roomCode))) setQrDataUrl(url);
+      })
       .catch(err => console.error('Erro gerando QR Code:', err));
     }
-  }, [remoteUrl]);
+  }, [remoteUrl, isOpen]);
 
   if (!isOpen) return null;
 
-  const handleCopy = () => {
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(remoteUrl);
+  const handleCopy = async () => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(remoteUrl);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = remoteUrl;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
+    } catch (err) {
+      console.warn('Copy error:', err);
     }
   };
 
   const handleApplyCode = (e: React.FormEvent) => {
     e.preventDefault();
-    if (customCode.trim()) {
-      onChangeRoomCode(customCode.trim().toUpperCase());
+    const clean = extractRoomCode(customCode);
+    if (clean) {
+      setCustomCode(clean);
+      onChangeRoomCode(clean);
     }
   };
 
@@ -76,7 +100,8 @@ export default function RemotePairModal({
     setCustomCode(scannedCode);
 
     if (onConnectAsControllerWithCode) {
-      setTimeout(() => {
+      if (scanTimerRef.current) clearTimeout(scanTimerRef.current);
+      scanTimerRef.current = setTimeout(() => {
         onConnectAsControllerWithCode(scannedCode);
         onClose();
       }, 500);
@@ -87,8 +112,8 @@ export default function RemotePairModal({
     <>
       <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-sm animate-in fade-in overflow-y-auto">
         <div className="bg-[#0E0F17] border border-gray-800 rounded-2xl max-w-md w-full p-5 sm:p-6 shadow-2xl relative text-white my-auto max-h-[92vh] overflow-y-auto">
-          <button 
-            onClick={onClose}
+          <button
+            onClick={handleClose}
             className="absolute top-4 right-4 text-gray-400 hover:text-white p-1 rounded-lg hover:bg-gray-800 transition-colors"
           >
             <X size={20} />

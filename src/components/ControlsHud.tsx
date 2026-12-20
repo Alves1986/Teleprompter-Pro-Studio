@@ -27,6 +27,8 @@ interface Props {
   onOpenBluetoothVerifier?: () => void;
   isBluetoothConnected?: boolean;
   hasMobileConnected?: boolean;
+  scriptContent?: string;
+  scriptTitle?: string;
 }
 
 const ControlStepper = ({ 
@@ -96,7 +98,9 @@ export default function ControlsHud({
   isPWAInstalled = false,
   onOpenBluetoothVerifier,
   isBluetoothConnected = false,
-  hasMobileConnected = false
+  hasMobileConnected = false,
+  scriptContent = '',
+  scriptTitle = ''
 }: Props) {
   const [isOpen, setIsOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -106,6 +110,7 @@ export default function ControlsHud({
     const handleFullscreenChange = () => {
       setIsFullscreen(!!document.fullscreenElement);
     };
+    handleFullscreenChange();
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     return () => {
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
@@ -157,27 +162,30 @@ export default function ControlsHud({
   };
 
   const handlePiP = async () => {
-    if ('documentPictureInPicture' in window) {
-      try {
-        const pipWindow = await (window as any).documentPictureInPicture.requestWindow({
-          width: 640,
-          height: 360
-        });
-        const root = document.getElementById('root');
-        if (root) {
-             const styleEl = document.createElement('link');
-             styleEl.rel = 'stylesheet';
-             styleEl.href = '/src/index.css'; 
-             pipWindow.document.head.appendChild(styleEl);
-             // Clone isn't interactive but displays. For an interactive PiP in React we would map a portal.
-             // Given limitations, we provide a placeholder notice or actual portal implementation if complex.
-             pipWindow.document.body.innerHTML = '<h2 style="font-family:sans-serif; text-align:center; padding: 20px;">[Modo Picture in Picture Ativo]</h2>';
-        }
-      } catch (err) {
-        console.log(err);
-      }
-    } else {
+    if (!('documentPictureInPicture' in window)) {
       alert('Seu navegador não suporta a API de Document Picture in Picture.');
+      return;
+    }
+    try {
+      const pipWindow = await (window as any).documentPictureInPicture.requestWindow({
+        width: 640,
+        height: 420
+      });
+      // Copia as folhas de estilo já carregadas (o caminho /src/index.css
+      // só existe em dev; em produção era 404 e a janela abria sem estilo).
+      document.querySelectorAll('link[rel="stylesheet"], style').forEach((node) => {
+        pipWindow.document.head.appendChild(node.cloneNode(true));
+      });
+      pipWindow.document.title = scriptTitle || 'Teleprompter';
+      const body = pipWindow.document.body;
+      body.style.cssText = 'margin:0;background:#0A0A0F;color:#e5e7eb;font-family:monospace;overflow-y:auto;';
+      const container = pipWindow.document.createElement('div');
+      container.style.cssText = 'padding:24px;font-size:32px;line-height:1.6;white-space:pre-wrap;';
+      // textContent (nunca innerHTML com texto do roteiro)
+      container.textContent = scriptContent || 'Sem roteiro carregado.';
+      body.appendChild(container);
+    } catch (err) {
+      console.warn('PiP error:', err);
     }
   };
 
@@ -189,7 +197,12 @@ export default function ControlsHud({
         </button>
       </div>
       
-      <div className="bg-[#0A0A0F]/95 backdrop-blur-md border border-gray-800 rounded-t-2xl sm:rounded-2xl p-3.5 sm:p-6 shadow-2xl flex flex-col gap-3 sm:gap-6 max-w-4xl w-full max-h-[80vh] overflow-y-auto pb-safe">
+      <div
+        aria-hidden={!isOpen}
+        // @ts-expect-error inert ainda não está nos tipos do React 18/19 instalados
+        inert={!isOpen ? '' : undefined}
+        className="bg-[#0A0A0F]/95 backdrop-blur-md border border-gray-800 rounded-t-2xl sm:rounded-2xl p-3.5 sm:p-6 shadow-2xl flex flex-col gap-3 sm:gap-6 max-w-4xl w-full max-h-[80vh] overflow-y-auto pb-safe"
+      >
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between border-b border-gray-800 pb-3 sm:pb-4 gap-2.5 sm:gap-4">
            <h3 className="text-lg sm:text-xl font-display font-bold text-white flex items-center gap-2">
              Controles de Reprodução <span className="text-[10px] bg-amber-500 text-black px-2 py-0.5 rounded tracking-widest hidden sm:inline-block">LIVE</span>
@@ -230,7 +243,7 @@ export default function ControlsHud({
           <ControlStepper 
             label="Velocidade" 
             value={config.speed} 
-            min={0} max={10} step={0.5} 
+            min={0.5} max={10} step={0.5}
             onChange={val => onUpdateConfig({ speed: val })} 
           />
           <ControlStepper 
@@ -395,7 +408,7 @@ export default function ControlsHud({
                 step="1"
                 placeholder="Livre"
                 value={config.targetMinutes || ''}
-                onChange={(e) => onUpdateConfig({ targetMinutes: Math.max(0, Number(e.target.value)) })}
+                onChange={(e) => onUpdateConfig({ targetMinutes: Math.min(600, Math.max(0, Number(e.target.value) || 0)) })}
                 className="w-12 bg-transparent text-amber-300 font-bold text-center focus:outline-none"
                 title="Meta de tempo limite em minutos (0 = livre)"
               />

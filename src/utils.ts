@@ -84,6 +84,8 @@ export const tokenizeScript = (content: string): TokenizedScript => {
         for (const token of tokens) {
           const clean = token.replace(/^[^\w\u00C0-\u017F]+|[^\w\u00C0-\u017F]+$/g, '');
           const normalized = normalizeVoiceText(clean);
+          // Tokens só de pontuação (—, ..., •) não são falados: não ocupam índice
+          if (!normalized) continue;
           const wordToken: ScriptWordToken = {
             globalIndex: globalWordCounter++,
             lineIndex: lineIdx,
@@ -105,6 +107,8 @@ export const tokenizeScript = (content: string): TokenizedScript => {
         for (const token of tokens) {
           const clean = token.replace(/^[^\w\u00C0-\u017F]+|[^\w\u00C0-\u017F]+$/g, '');
           const normalized = normalizeVoiceText(clean);
+          // Tokens só de pontuação (—, ..., •) não são falados: não ocupam índice
+          if (!normalized) continue;
           const wordToken: ScriptWordToken = {
             globalIndex: globalWordCounter++,
             lineIndex: lineIdx,
@@ -136,6 +140,8 @@ export const tokenizeScript = (content: string): TokenizedScript => {
 export const normalizeVoiceText = (text: string): string => {
   if (!text) return '';
   let normalized = text
+    .replace(/(\d)\.(\d{3})\b/g, '$1$2') // 1.000 -> 1000 (separador de milhar)
+    .replace(/(\d)\.(\d{3})\b/g, '$1$2') // 1.000.000 -> 1000000
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '') // remove diacritics / accents
     .toLowerCase()
@@ -229,26 +235,42 @@ export const levenshteinDistance = (a: string, b: string): number => {
 
 // Fuzzy match two Portuguese words (handles phonetics, tenses, accents, plurals)
 export const fuzzyWordMatch = (spoken: string, target: string): { matches: boolean; score: number } => {
+  if (!spoken || !target) return { matches: false, score: 0 };
   if (spoken === target) return { matches: true, score: 1.5 };
+
+  // Palavra composta no roteiro ("bem-vindo" -> "bem vindo"): casa com qualquer parte falada
+  if (target.includes(' ')) {
+    for (const part of target.split(' ')) {
+      const partMatch = fuzzyWordMatch(spoken, part);
+      if (partMatch.matches) return { matches: true, score: Math.min(partMatch.score, 1.25) };
+    }
+    return { matches: false, score: 0 };
+  }
   if (spoken.length < 3 || target.length < 3) return { matches: false, score: 0 };
 
-  const stemSpoken = portugueseStem(spoken);
-  const stemTarget = portugueseStem(target);
-
-  if (stemSpoken === stemTarget && stemSpoken.length >= 3) {
-    return { matches: true, score: 1.25 };
+  // Variantes: radical + singular simples (casas->casa, falas->fala, meses->mes)
+  const variants = (word: string): Set<string> => {
+    const set = new Set<string>([word, portugueseStem(word)]);
+    if (word.endsWith('es') && word.length > 4) set.add(word.slice(0, -2));
+    if (word.endsWith('s') && word.length > 3) set.add(word.slice(0, -1));
+    return set;
+  };
+  const spokenVariants = variants(spoken);
+  for (const v of variants(target)) {
+    if (v.length >= 3 && spokenVariants.has(v)) {
+      return { matches: true, score: 1.25 };
+    }
   }
 
-  // Prefix match for longer words (e.g. teleprompter, inteligencia)
-  if (spoken.length >= 5 && target.length >= 5) {
-    if (spoken.slice(0, 4) === target.slice(0, 4)) {
-      return { matches: true, score: 1.1 };
-    }
-    if (Math.abs(spoken.length - target.length) <= 2) {
-      const dist = levenshteinDistance(spoken, target);
-      if (dist <= 1) return { matches: true, score: 1.0 };
-      if (spoken.length >= 7 && dist <= 2) return { matches: true, score: 0.85 };
-    }
+  // Prefixo comum longo (cantar/cantando, inteligencia/inteligente).
+  // Exige 5 letras iguais para não casar casamento/casaco, parada/parado etc.
+  if (spoken.length >= 6 && target.length >= 6 && spoken.slice(0, 5) === target.slice(0, 5)) {
+    return { matches: true, score: 1.1 };
+  }
+  if (spoken.length >= 5 && target.length >= 5 && Math.abs(spoken.length - target.length) <= 2) {
+    const dist = levenshteinDistance(spoken, target);
+    if (dist <= 1) return { matches: true, score: 1.0 };
+    if (spoken.length >= 7 && dist <= 2) return { matches: true, score: 0.85 };
   }
 
   return { matches: false, score: 0 };
@@ -274,9 +296,9 @@ export const calculateStats = (text: string): TextStats => {
   const estimatedSegments = (text.match(/\[PAUSA\]/gi) || []).length + 1;
   const wpmRecommended = 130; // Suggested WPM for prompters
   
-  const totalMinutes = wordCount / wpmRecommended;
-  const readingTimeMinutes = Math.floor(totalMinutes);
-  const readingTimeSeconds = Math.round((totalMinutes - readingTimeMinutes) * 60);
+  const totalSeconds = Math.round((wordCount / wpmRecommended) * 60);
+  const readingTimeMinutes = Math.floor(totalSeconds / 60);
+  const readingTimeSeconds = totalSeconds % 60;
 
   return {
     wordCount,
@@ -291,8 +313,9 @@ export const calculateStats = (text: string): TextStats => {
 };
 
 export const formatTime = (seconds: number) => {
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
+  const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  const m = Math.floor(safe / 60);
+  const s = Math.floor(safe % 60);
   return `${m}:${s.toString().padStart(2, '0')}`;
 };
 
@@ -320,8 +343,11 @@ export const splitScriptIntervalsLocally = (text: string): string => {
       continue;
     }
 
-    // Se a linha já é um marcador (ex: [PAUSA], [CUE:...], [BLOCO:...], etc.), mantém exatamente como está
-    if (/^\[(?:PAUSA|CUE|NOTA|ÊNFASE|BLOCO|SEÇÃO|SEGMENTO)(?::.*?)?\]/i.test(rawLine)) {
+    // Linha só de marcador (ou título de bloco/cue/nota) fica intacta.
+    // "[ÊNFASE: x] texto longo..." é fala e entra no processamento abaixo.
+    const isMarkerOnlyLine = /^\[(?:PAUSA|CUE|NOTA|BLOCO|SEÇÃO|SECAO|SEGMENTO)(?::[^\]]*)?\]\s*$/i.test(rawLine)
+      || /^\[(?:BLOCO|SEÇÃO|SECAO|SEGMENTO):[^\]]*\]/i.test(rawLine);
+    if (isMarkerOnlyLine) {
       if (/^\[PAUSA\]/i.test(rawLine)) {
         wordsSincePause = 0;
         phrasesSincePause = 0;
@@ -330,10 +356,30 @@ export const splitScriptIntervalsLocally = (text: string): string => {
       continue;
     }
 
-    // Divide parágrafos ou frases longas respeitando pontuação
-    const sentences = rawLine.match(/[^.!?:]+[.!?:]*|.+/g) || [rawLine];
+    // Protege marcadores inline ([ÊNFASE: texto com espaços]) para a quebra
+    // de linhas nunca partir um marcador no meio.
+    const inlineMarkers: string[] = [];
+    const protectedLine = rawLine.replace(/\[(?:PAUSA|ÊNFASE|ENFASE|CUE|NOTA|BLOCO|SEÇÃO|SECAO|SEGMENTO)(?::[^\]]+)?\]/gi, (m) => {
+      inlineMarkers.push(m);
+      return `\u0001${inlineMarkers.length - 1}\u0002`;
+    });
+    const restoreMarkers = (line: string) =>
+      line.replace(/\u0001(\d+)\u0002/g, (_m, i) => inlineMarkers[Number(i)] ?? _m);
+    const pushLine = (line: string) => processedLines.push(restoreMarkers(line));
 
-    for (const rawSentence of sentences) {
+    // Divide em frases sem quebrar decimais (10.30, 1.000) nem abreviaturas (Dr., Sra.)
+    const sentences = protectedLine.match(/.*?(?:[.!?]+(?=\s|$)|:(?=\s)|$)/g)?.filter(x => x.trim()) || [protectedLine];
+    const mergedSentences: string[] = [];
+    for (const part of sentences) {
+      const prev = mergedSentences[mergedSentences.length - 1];
+      if (prev && /(?:\b(?:Dr|Dra|Sr|Sra|Prof|Profa|etc|obs|pág|pag)\.|\d\.)$/i.test(prev.trim())) {
+        mergedSentences[mergedSentences.length - 1] = prev + part;
+      } else {
+        mergedSentences.push(part);
+      }
+    }
+
+    for (const rawSentence of mergedSentences) {
       const sentence = rawSentence.trim();
       if (!sentence) continue;
 
@@ -352,19 +398,19 @@ export const splitScriptIntervalsLocally = (text: string): string => {
               const nextWord = subWords[i + 1] || '';
               const isConnector = /^(e|mas|porque|pois|onde|quando|que|para|com|como|se|ou|porém|contudo)$/i.test(nextWord);
               if (chunk.length >= 4 && (isConnector || chunk.length >= 7)) {
-                processedLines.push(chunk.join(' '));
+                pushLine(chunk.join(' '));
                 chunk = [];
               }
             }
             if (chunk.length > 0) {
-              processedLines.push(chunk.join(' '));
+              pushLine(chunk.join(' '));
             }
           } else if (sub.trim()) {
-            processedLines.push(sub.trim());
+            pushLine(sub.trim());
           }
         }
       } else {
-        processedLines.push(sentence);
+        pushLine(sentence);
       }
 
       phrasesSincePause++;
@@ -466,6 +512,9 @@ export const parseScriptBlocks = (text: string) => {
 
   pushCurrentBlock();
 
+  // Sem nenhuma palavra falada não há escaleta
+  if (blocks.every(b => b.wordCount === 0)) return [];
+
   // If no explicit markers found and script is long, divide into 3-4 natural blocks
   if (blocks.length <= 1 && lines.length > 15) {
     const splitCount = Math.min(4, Math.ceil(lines.length / 10));
@@ -513,10 +562,119 @@ export const playAudioBeep = (freq = 880, durationMs = 120, type: OscillatorType
       gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + durationMs / 1000);
       osc.connect(gain);
       gain.connect(audioCtx.destination);
+      osc.onended = () => {
+        try { osc.disconnect(); gain.disconnect(); } catch {}
+      };
       osc.start();
       osc.stop(audioCtx.currentTime + durationMs / 1000);
     }
   } catch (e) {
     console.warn('AudioContext not available or blocked:', e);
   }
+};
+
+export interface TrechoMatch {
+  score: number;
+  startIdx: number;
+  endIdx: number;
+  matchedWords: number;
+}
+
+/**
+ * Procura o trecho falado dentro de uma janela do roteiro tokenizado.
+ * Função pura (testável fora do React): o VoiceFollowTracker só orquestra
+ * as janelas (frente, trás, global) e os limiares.
+ */
+export const findBestTrechoMatch = (
+  allWords: ScriptWordToken[],
+  spokenTokens: string[],
+  searchStart: number,
+  searchEnd: number,
+  currentWordIdx: number
+): TrechoMatch => {
+  if (allWords.length === 0 || spokenTokens.length === 0) {
+    return { score: 0, startIdx: -1, endIdx: -1, matchedWords: 0 };
+  }
+  const startBound = Math.max(0, searchStart);
+  const endBound = Math.min(allWords.length - 1, searchEnd);
+  let bestScore = 0;
+  let bestStart = -1;
+  let bestEnd = -1;
+  let bestMatchedWords = 0;
+
+  for (let candidateStart = startBound; candidateStart <= endBound; candidateStart++) {
+    let currentScore = 0;
+    let consecutive = 0;
+    let matchedCount = 0;
+    let lastMatchedScriptPos = -1;
+    let firstMatchedScriptPos = -1;
+    let scriptScanPos = candidateStart;
+
+    for (let sIdx = 0; sIdx < spokenTokens.length; sIdx++) {
+      const sw = spokenTokens[sIdx];
+      if (sw.length < 2) continue;
+      const isStopWord = PORTUGUESE_STOP_WORDS.has(sw);
+      let foundWordPos = -1;
+      let wordScore = 0;
+      const lookahead = Math.min(allWords.length - 1, scriptScanPos + 4);
+      for (let pIdx = scriptScanPos; pIdx <= lookahead; pIdx++) {
+        const match = fuzzyWordMatch(sw, allWords[pIdx].normalizedWord);
+        if (match.matches) {
+          foundWordPos = pIdx;
+          wordScore = match.score;
+          break;
+        }
+      }
+      if (foundWordPos !== -1) {
+        matchedCount++;
+        if (firstMatchedScriptPos === -1) firstMatchedScriptPos = foundWordPos;
+        currentScore += (isStopWord ? 0.45 : 1.85) * wordScore;
+        if (lastMatchedScriptPos !== -1 && foundWordPos === lastMatchedScriptPos + 1) {
+          consecutive++;
+          currentScore += 2.8 * consecutive;
+        } else {
+          consecutive = 0;
+        }
+        lastMatchedScriptPos = foundWordPos;
+        scriptScanPos = foundWordPos + 1;
+      }
+    }
+
+    const distFromCurrent = Math.abs(candidateStart - currentWordIdx);
+    const proximityMultiplier = 1.0 + Math.max(0, (15 - distFromCurrent) * 0.04);
+    const finalScore = currentScore * proximityMultiplier;
+    if (finalScore > bestScore && matchedCount >= 1) {
+      bestScore = finalScore;
+      bestStart = firstMatchedScriptPos !== -1 ? firstMatchedScriptPos : candidateStart;
+      bestEnd = lastMatchedScriptPos !== -1 ? lastMatchedScriptPos : candidateStart;
+      bestMatchedWords = matchedCount;
+    }
+  }
+
+  return { score: bestScore, startIdx: bestStart, endIdx: bestEnd, matchedWords: bestMatchedWords };
+};
+
+export type VoiceCommand = 'play' | 'pause' | 'speed_up' | 'speed_down' | 'restart';
+
+/**
+ * Comando de voz só vale como frase curta isolada (até 4 palavras).
+ * Ler um roteiro que contém "continuar"/"pausa"/"play" não dispara nada.
+ */
+export const parseVoiceCommand = (spokenText: string): VoiceCommand | null => {
+  if (!spokenText) return null;
+  const clean = normalizeVoiceText(spokenText);
+  const tokens = clean.split(' ').filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 4) return null;
+  const has = (phrase: string) => new RegExp(`(^| )${phrase}( |$)`).test(clean);
+
+  if (has('pausar') || has('pausa') || has('parar teleprompter') || has('parar texto') ||
+      clean === 'parar' || has('espera um pouco')) return 'pause';
+  if (has('continuar') || has('prosseguir') || has('rolar texto') || has('play') ||
+      has('iniciar leitura') || clean === 'rolar') return 'play';
+  if (has('mais rapido') || has('acelerar') || has('aumentar velocidade')) return 'speed_up';
+  if (has('mais devagar') || has('desacelerar') || has('diminuir velocidade') ||
+      has('mais lento')) return 'speed_down';
+  if (has('reiniciar') || has('voltar ao inicio') || has('do comeco') ||
+      has('recomecar')) return 'restart';
+  return null;
 };

@@ -7,7 +7,7 @@ import { useOrientation } from '../hooks/useOrientation';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import InstallGuideModal from './InstallGuideModal';
 import RemoteLatencyIndicator from './RemoteLatencyIndicator';
-import { RemoteClient, ConnectionMode, RemoteStatus } from '../services/remoteService';
+import { RemoteClient, ConnectionMode, RemoteStatus, extractRoomCode, generateRoomCode } from '../services/remoteService';
 import { detectCurrentDevice } from '../services/deviceDetection';
 
 interface RemoteState {
@@ -27,7 +27,7 @@ interface Props {
 }
 
 export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props) {
-  const [roomCode, setRoomCode] = useState(initialRoomCode.toUpperCase() || 'STUDIO1');
+  const [roomCode, setRoomCode] = useState(() => extractRoomCode(initialRoomCode) || generateRoomCode());
   const [isConnected, setIsConnected] = useState(false);
   const [hasHost, setHasHost] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
@@ -53,6 +53,11 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
   });
 
   const remoteClientRef = useRef<RemoteClient | null>(null);
+  const isPlayingRef = useRef(false);
+  isPlayingRef.current = state.isPlaying;
+  const detectedDevicesRef = useRef<string[]>([]);
+  detectedDevicesRef.current = detectedMobileBluetoothDevices;
+  const hasHostRef = useRef(false);
 
   // Synchronize roomCode if initialRoomCode prop changes
   useEffect(() => {
@@ -96,7 +101,15 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
     setConnectionHandshakeProgress(35);
 
     const client = new RemoteClient(roomCode, 'controller', {
+      onCommand: (action) => {
+        if (action === 'test_signal') {
+          vibrate(80);
+          setScanNotice('Sinal de teste recebido do Teleprompter!');
+          setTimeout(() => setScanNotice(null), 4000);
+        }
+      },
       onState: (data) => {
+        hasHostRef.current = true;
         setIsConnected(true);
         setHasHost(true);
         setIsConnecting(false);
@@ -108,7 +121,7 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
           fontSize: data.fontSize !== undefined ? data.fontSize : prev.fontSize,
           progressPercent: data.progressPercent !== undefined ? data.progressPercent : prev.progressPercent,
           scriptTitle: data.scriptTitle || prev.scriptTitle,
-          wordCount: data.wordCount || prev.wordCount,
+          wordCount: data.wordCount ?? prev.wordCount,
           cuePoints: data.cuePoints || prev.cuePoints,
           activeCue: data.activeCue
         }));
@@ -119,6 +132,7 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
         setConnectionMode(status.mode);
         setRemoteStatus(status);
         if (status.hasHost) {
+          hasHostRef.current = true;
           setIsConnecting(false);
           setConnectionHandshakeProgress(100);
         } else if (status.isConnected) {
@@ -133,9 +147,11 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
     // Request immediate state sync
     client.sendCommand('request_sync');
 
-    // Periodic sync poll every 2.5s until host state is received
+    // Pede sync até o host responder; depois para (antes pedia para sempre,
+    // forçando o host a ressincronizar a cada 2,5s sem necessidade).
+    hasHostRef.current = false;
     const syncInterval = setInterval(() => {
-      if (client) {
+      if (!hasHostRef.current) {
         client.sendCommand('request_sync');
       }
     }, 2500);
@@ -170,10 +186,11 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
       setConnectionHandshakeProgress(40);
       setScanNotice(`QR Code lido com sucesso! Sala: ${clean}`);
       setTimeout(() => setScanNotice(null), 5000);
-      setRoomCode(clean);
-      if (remoteClientRef.current) {
-        remoteClientRef.current.changeRoom(clean);
-        remoteClientRef.current.sendCommand('request_sync');
+      if (clean === roomCode) {
+        remoteClientRef.current?.sendCommand('request_sync');
+      } else {
+        // Trocar o estado recria o cliente na sala nova (efeito acima)
+        setRoomCode(clean);
       }
     }
   };
@@ -194,16 +211,20 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
     }
   };
 
-  // Initial announcement of mobile device to host
+  // Anuncia presença ao conectar e mantém heartbeat p/ o host expirar fantasmas
   useEffect(() => {
-    if (isConnected) {
-      sendDeviceStatus(detectedMobileBluetoothDevices);
-    }
+    if (!isConnected) return;
+    sendDeviceStatus(detectedDevicesRef.current);
+    const timer = setInterval(() => {
+      sendDeviceStatus(detectedDevicesRef.current);
+    }, 15_000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isConnected, detectedMobileBluetoothDevices]);
 
   // Mobile Gamepad & Bluetooth Pedal Poller
   useEffect(() => {
-    let lastButtonStates: boolean[] = [];
+    const prevPressed = new Map<string, boolean>();
     const interval = setInterval(() => {
       if (typeof navigator === 'undefined' || !navigator.getGamepads) return;
       const gamepads = navigator.getGamepads();
@@ -211,60 +232,51 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
 
       for (let i = 0; i < gamepads.length; i++) {
         const gp = gamepads[i];
-        if (gp && gp.connected) {
-          names.push(gp.id || `Pedal/Gamepad ${i + 1}`);
+        if (!gp || !gp.connected) continue;
+        names.push(gp.id || `Pedal/Gamepad ${i + 1}`);
+        if (!gp.buttons) continue;
 
-          if (gp.buttons) {
-            for (let b = 0; b < gp.buttons.length; b++) {
-              const isPressed = !!gp.buttons[b]?.pressed;
-              if (isPressed && !lastButtonStates[b]) {
-                vibrate(40);
-                let action = 'toggle_play';
-                if (b === 0) {
-                  action = 'toggle_play';
-                  const nextPlay = !state.isPlaying;
-                  setState(prev => ({ ...prev, isPlaying: nextPlay }));
-                  sendCommand(nextPlay ? 'play' : 'pause');
-                } else if (b === 12) {
-                  action = 'speed_up';
-                  sendCommand('speed_up');
-                } else if (b === 13) {
-                  action = 'speed_down';
-                  sendCommand('speed_down');
-                } else if (b === 1) {
-                  action = 'restart';
-                  sendCommand('restart');
-                } else {
-                  action = 'toggle_play';
-                  const nextPlay = !state.isPlaying;
-                  setState(prev => ({ ...prev, isPlaying: nextPlay }));
-                  sendCommand(nextPlay ? 'play' : 'pause');
-                }
+        for (let b = 0; b < gp.buttons.length; b++) {
+          const isPressed = !!gp.buttons[b]?.pressed;
+          const key = `${i}:${b}`;
+          const wasPressed = prevPressed.get(key) ?? false;
+          prevPressed.set(key, isPressed);
+          if (!isPressed || wasPressed) continue;
 
-                sendDeviceStatus(names, {
-                  button: b,
-                  action,
-                  timestamp: Date.now(),
-                  source: 'gamepad'
-                });
-              }
-              lastButtonStates[b] = isPressed;
-            }
+          vibrate(40);
+          let action = 'toggle_play';
+          if (b === 12) {
+            action = 'speed_up';
+            sendCommand('speed_up');
+          } else if (b === 13) {
+            action = 'speed_down';
+            sendCommand('speed_down');
+          } else if (b === 1) {
+            action = 'restart';
+            sendCommand('restart');
+          } else {
+            const nextPlay = !isPlayingRef.current;
+            setState(prev => ({ ...prev, isPlaying: nextPlay }));
+            sendCommand(nextPlay ? 'play' : 'pause');
           }
+          sendDeviceStatus(names, { button: b, action, timestamp: Date.now(), source: 'gamepad' });
         }
       }
 
-      if (names.length !== detectedMobileBluetoothDevices.length) {
+      if (names.join('|') !== detectedDevicesRef.current.join('|')) {
         setDetectedMobileBluetoothDevices(names);
       }
     }, 100);
 
     return () => clearInterval(interval);
-  }, [state.isPlaying, detectedMobileBluetoothDevices]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Mobile Keyboard Bluetooth Pedal listener
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       const pedalKeys = ['Space', 'PageDown', 'PageUp', 'ArrowUp', 'ArrowDown'];
       if (pedalKeys.includes(e.code)) {
         e.preventDefault();
@@ -272,7 +284,7 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
         let action = 'toggle_play';
         if (e.code === 'Space' || e.code === 'PageDown') {
           action = 'toggle_play';
-          const nextPlay = !state.isPlaying;
+          const nextPlay = !isPlayingRef.current;
           setState(prev => ({ ...prev, isPlaying: nextPlay }));
           sendCommand(nextPlay ? 'play' : 'pause');
         } else if (e.code === 'ArrowUp' || e.code === 'PageUp') {
@@ -283,7 +295,7 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
           sendCommand('speed_down');
         }
 
-        sendDeviceStatus(detectedMobileBluetoothDevices, {
+        sendDeviceStatus(detectedDevicesRef.current, {
           button: e.code,
           action,
           timestamp: Date.now(),
@@ -294,7 +306,8 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [state.isPlaying, detectedMobileBluetoothDevices]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
     <div className="min-h-[100dvh] h-[100dvh] bg-[#07070A] text-white flex flex-col justify-between p-3 sm:p-6 pt-safe pb-safe select-none font-sans overflow-y-auto">
@@ -325,7 +338,10 @@ export default function RemoteControlPad({ initialRoomCode = '', onExit }: Props
             <button 
               onClick={() => {
                 const newCode = prompt('Digite o código da sala do Teleprompter:', roomCode);
-                if (newCode && newCode.trim()) setRoomCode(newCode.trim().toUpperCase());
+                if (newCode && newCode.trim()) {
+                  const clean = extractRoomCode(newCode);
+                  if (clean) setRoomCode(clean);
+                }
               }}
               className="text-[11px] sm:text-xs text-gray-400 hover:text-white transition-colors"
               title="Clique para alterar a sala de conexão"

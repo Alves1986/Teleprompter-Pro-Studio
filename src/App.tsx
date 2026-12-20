@@ -12,7 +12,7 @@ import BluetoothVerifierModal from './components/BluetoothVerifierModal';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import InstallAppBanner from './components/InstallAppBanner';
 import InstallGuideModal from './components/InstallGuideModal';
-import { RemoteClient } from './services/remoteService';
+import { RemoteClient, generateRoomCode, extractRoomCode } from './services/remoteService';
 
 const DEFAULT_CONFIG: PrompterConfig = {
   speed: 2,
@@ -40,10 +40,31 @@ const DEFAULT_CONFIG: PrompterConfig = {
   customKeyBindings: DEFAULT_KEY_BINDINGS
 };
 
+const safeStorageSet = (key: string, value: string) => {
+  try {
+    localStorage.setItem(key, value);
+  } catch (err) {
+    console.warn(`Não foi possível salvar ${key} no aparelho:`, err);
+  }
+};
+
 export default function App() {
   const [config, setConfig] = useState<PrompterConfig>(() => {
-    const saved = localStorage.getItem('tp_config');
-    return saved ? { ...DEFAULT_CONFIG, ...JSON.parse(saved) } : DEFAULT_CONFIG;
+    try {
+      const saved = localStorage.getItem('tp_config');
+      if (!saved) return DEFAULT_CONFIG;
+      const parsed = JSON.parse(saved);
+      if (!parsed || typeof parsed !== 'object') return DEFAULT_CONFIG;
+      const merged = { ...DEFAULT_CONFIG, ...parsed };
+      // Config corrompida/adulterada não pode derrubar o app na abertura
+      if (typeof merged.speed !== 'number' || !Number.isFinite(merged.speed)) merged.speed = DEFAULT_CONFIG.speed;
+      if (typeof merged.fontSize !== 'number' || !Number.isFinite(merged.fontSize)) merged.fontSize = DEFAULT_CONFIG.fontSize;
+      if (typeof merged.width !== 'number' || !Number.isFinite(merged.width)) merged.width = DEFAULT_CONFIG.width;
+      if (typeof merged.lineHeight !== 'number' || !Number.isFinite(merged.lineHeight)) merged.lineHeight = DEFAULT_CONFIG.lineHeight;
+      return merged;
+    } catch {
+      return DEFAULT_CONFIG;
+    }
   });
 
   // Unified Room Code for Remote Control Pairing
@@ -51,11 +72,14 @@ export default function App() {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const urlCode = params.get('remote');
-      if (urlCode) return urlCode.toUpperCase();
+      if (urlCode) {
+        const clean = extractRoomCode(urlCode);
+        if (clean) return clean;
+      }
       const cached = sessionStorage.getItem('tp_room_code');
       if (cached) return cached;
     }
-    const generated = 'STUDIO-' + Math.floor(1000 + Math.random() * 9000);
+    const generated = generateRoomCode();
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.setItem('tp_room_code', generated);
     }
@@ -88,10 +112,13 @@ export default function App() {
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (parsed.id === 'temp' || !parsed.id) {
-          parsed.id = 'default-studio-script';
-        }
-        return parsed;
+        if (!parsed || typeof parsed !== 'object') throw new Error('invalid');
+        return {
+          id: parsed.id && parsed.id !== 'temp' ? String(parsed.id) : 'default-studio-script',
+          title: typeof parsed.title === 'string' ? parsed.title : 'Novo Roteiro Studio',
+          content: typeof parsed.content === 'string' ? parsed.content : '',
+          lastModified: typeof parsed.lastModified === 'number' ? parsed.lastModified : Date.now()
+        };
       } catch {}
     }
     return { 
@@ -161,7 +188,9 @@ export default function App() {
               connectedAt: payload.connectedAt || Date.now(),
               lastSeen: Date.now(),
               bluetoothConnected: Boolean(payload.bluetoothConnected),
-              bluetoothDevices: payload.bluetoothDevices || [],
+              bluetoothDevices: Array.isArray(payload.bluetoothDevices)
+                ? payload.bluetoothDevices.filter((d: any) => typeof d === 'string').slice(0, 10)
+                : [],
               lastSignal: payload.lastSignal
             }, ...existing];
           });
@@ -187,6 +216,7 @@ export default function App() {
     return () => {
       client.destroy();
       hostClientRef.current = null;
+      setControllersCount(0);
     };
   }, [roomCode, activeTab]);
 
@@ -205,6 +235,17 @@ export default function App() {
     }
   }, [config.speed, config.fontSize, currentScript.title, currentScript.content, activeTab]);
 
+  // Dispositivo móvel sem sinal há 45s sai da lista (não fica "conectado" fantasma)
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setConnectedMobileDevices(prev => {
+        const fresh = prev.filter(d => Date.now() - d.lastSeen < 45_000);
+        return fresh.length === prev.length ? prev : fresh;
+      });
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, []);
+
   useEffect(() => {
     // Permitir rotação livre de acordo com a orientação do aparelho
     if (typeof screen !== 'undefined' && screen.orientation && typeof (screen.orientation as any).unlock === 'function') {
@@ -218,6 +259,7 @@ export default function App() {
 
   // Carregar scripts do LocalStorage ao montar ou ao abrir a Biblioteca
   useEffect(() => {
+    if (activeTab === 'prompter' || activeTab === 'remote') return;
     async function loadScripts() {
       try {
         const fetchedScripts = await scriptsApi.getAll();
@@ -230,17 +272,11 @@ export default function App() {
   }, [activeTab]);
 
   useEffect(() => {
-    localStorage.setItem('tp_config', JSON.stringify(config));
+    safeStorageSet('tp_config', JSON.stringify(config));
   }, [config]);
 
   useEffect(() => {
-    if (scripts.length > 0) {
-      localStorage.setItem('tp_scripts_local_backup', JSON.stringify(scripts));
-    }
-  }, [scripts]);
-
-  useEffect(() => {
-    localStorage.setItem('tp_current_script', JSON.stringify(currentScript));
+    safeStorageSet('tp_current_script', JSON.stringify(currentScript));
     // Sincroniza script atual na lista de scripts se já existir
     setScripts(prev => {
       const idx = prev.findIndex(s => s.id === currentScript.id);
@@ -287,6 +323,11 @@ export default function App() {
           if (window.history && window.history.replaceState) {
             window.history.replaceState({}, document.title, window.location.pathname);
           }
+          // Código novo: voltar ao editor como host da sala que você
+          // controlava expulsaria o apresentador real dela.
+          const fresh = generateRoomCode();
+          setRoomCode(fresh);
+          try { sessionStorage.setItem('tp_room_code', fresh); } catch {}
           setActiveTab('editor');
         }} 
       />
@@ -491,7 +532,7 @@ export default function App() {
         onOpenShortcuts={() => setIsShortcutsOpen(true)}
         onSendTestSignal={() => {
           if (hostClientRef.current) {
-            hostClientRef.current.sendCommand('toggle_play');
+            hostClientRef.current.sendCommand('test_signal');
           }
         }}
       />

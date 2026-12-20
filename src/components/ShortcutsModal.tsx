@@ -102,19 +102,22 @@ export default function ShortcutsModal({
         return;
       }
 
+      if (['ShiftLeft','ShiftRight','ControlLeft','ControlRight','AltLeft','AltRight','MetaLeft','MetaRight'].includes(pressedCode)) {
+        return; // modificador sozinho não vira atalho
+      }
       setCurrentBindings(prev => {
-        const currentList = Array.isArray(prev[activeRecordingAction]) 
-          ? [...(prev[activeRecordingAction] as string[])] 
+        // Uma tecla, uma ação: remove das outras para não disparar duas coisas
+        const next: CustomKeyBindings = { ...prev };
+        (Object.keys(next) as (keyof CustomKeyBindings)[]).forEach((key) => {
+          if (Array.isArray(next[key])) {
+            (next as any)[key] = (next[key] as string[]).filter(k => k !== pressedCode);
+          }
+        });
+        const currentList = Array.isArray(next[activeRecordingAction])
+          ? [...(next[activeRecordingAction] as string[])]
           : [];
-
-        if (!currentList.includes(pressedCode)) {
-          currentList.push(pressedCode);
-        }
-
-        return {
-          ...prev,
-          [activeRecordingAction]: currentList
-        };
+        currentList.push(pressedCode);
+        return { ...next, [activeRecordingAction]: currentList };
       });
 
       setActiveRecordingAction(null);
@@ -129,6 +132,7 @@ export default function ShortcutsModal({
     if (!isOpen) return;
 
     let intervalId: NodeJS.Timeout | null = null;
+    const prevPressed = new Map<string, boolean>();
 
     const scanGamepads = () => {
       if (typeof navigator === 'undefined' || !navigator.getGamepads) return;
@@ -140,13 +144,17 @@ export default function ShortcutsModal({
         if (gp) {
           names.push(gp.id || `Dispositivo ${i + 1}`);
 
-          // Checar se algum botão foi pressionado
+          // Borda de subida: botão já segurado ao clicar em "Mapear" não mapeia sozinho
           if (gp.buttons) {
             for (let b = 0; b < gp.buttons.length; b++) {
-              if (gp.buttons[b]?.pressed) {
-                setLastGamepadPressed({ id: gp.id, button: b });
-
-                // Se estiver gravando um comando de pedal específico:
+              const pressed = !!gp.buttons[b]?.pressed;
+              const key = `${i}:${b}`;
+              const was = prevPressed.get(key) ?? false;
+              prevPressed.set(key, pressed);
+              if (pressed && !was) {
+                setLastGamepadPressed(prev =>
+                  prev?.id === gp.id && prev?.button === b ? prev : { id: gp.id, button: b }
+                );
                 if (recordingPedalAction) {
                   setCurrentBindings(prev => ({
                     ...prev,
@@ -161,7 +169,9 @@ export default function ShortcutsModal({
         }
       }
 
-      setDetectedGamepads(names);
+      setDetectedGamepads(prev =>
+        prev.length === names.length && prev.every((n, i) => n === names[i]) ? prev : names
+      );
     };
 
     intervalId = setInterval(scanGamepads, 100);

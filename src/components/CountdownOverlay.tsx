@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { playAudioBeep } from '../utils';
 
 interface Props {
@@ -14,10 +14,24 @@ export default function CountdownOverlay({
 }: Props) {
   const [timeLeft, setTimeLeft] = useState(durationSeconds);
   const [isAction, setIsAction] = useState(false);
+  const finishedRef = useRef(false);
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
+
+  const finish = () => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    onCompleteRef.current();
+  };
 
   useEffect(() => {
+    finishedRef.current = false;
     setTimeLeft(durationSeconds);
     setIsAction(false);
+    if (durationSeconds <= 0) {
+      finish();
+      return;
+    }
 
     // Initial beep
     playAudioBeep(700, 100);
@@ -31,19 +45,22 @@ export default function CountdownOverlay({
       } else if (current === 0) {
         setIsAction(true);
         playAudioBeep(1200, 250);
-        setTimeout(() => {
-          clearInterval(interval);
-          onComplete();
-        }, 600);
+        clearInterval(interval);
+        actionTimeout = setTimeout(finish, 600);
       }
     }, 1000);
+    let actionTimeout: NodeJS.Timeout | null = null;
 
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      if (actionTimeout) clearTimeout(actionTimeout);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [durationSeconds]);
 
   return (
     <div 
-      onClick={onComplete}
+      onClick={finish}
       className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 backdrop-blur-md cursor-pointer select-none"
     >
       <div className="relative flex items-center justify-center">
@@ -71,6 +88,7 @@ export default function CountdownOverlay({
       <button
         onClick={(e) => {
           e.stopPropagation();
+          finishedRef.current = true; // cancelar no "AÇÃO!" não inicia depois
           onCancel();
         }}
         className="mt-4 px-4 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white text-xs font-semibold transition-colors"

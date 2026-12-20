@@ -37,6 +37,24 @@ type CommandCallback = (action: string, payload?: any) => void;
 type StatusCallback = (status: RemoteStatus) => void;
 
 /**
+ * Código de sala novo: 6 caracteres sem ambiguidade (sem 0/O, 1/I/L),
+ * ~887 milhões de combinações — o formato antigo STUDIO-XXXX tinha só 9 mil
+ * e qualquer pessoa podia adivinhar/brute-force e controlar o teleprompter.
+ */
+export function generateRoomCode(): string {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let code = '';
+  const buf = new Uint32Array(6);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < 6; i++) code += alphabet[buf[i] % alphabet.length];
+  } else {
+    for (let i = 0; i < 6; i++) code += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return `STUDIO-${code}`;
+}
+
+/**
  * Extracts and cleans a room code from a scanned string or URL.
  * Handles:
  * - Full URLs with ?remote=XYZ or &remote=XYZ
@@ -71,6 +89,9 @@ export function extractRoomCode(raw: string): string {
     return match[1].trim().toUpperCase();
   }
 
+  // URL sem parâmetro de sala não é código (QR de outro site não pareia)
+  if (/^https?:\/\//i.test(trimmed)) return '';
+
   // Otherwise return alphanumeric + hyphen sanitized string (max 24 chars)
   const sanitized = trimmed.replace(/[^a-zA-Z0-9_-]/g, '').toUpperCase().slice(0, 24);
   return sanitized;
@@ -89,8 +110,17 @@ export class RemoteClient {
   private currentLatency = 0;
   private lastCommandId = 0;
   private isDestroyed = false;
-  private pendingWsMessages: any[] = [];
+  private pendingWsMessages: { data: any; queuedAt: number }[] = [];
+  private lastStateTimestamp = 0;
+  private lastPingId = '';
   private lastSyncedState: Partial<RemoteSyncState> | null = null;
+  private storageHandler: ((e: StorageEvent) => void) | null = null;
+  private reconnectAttempts = 0;
+  private pollInFlight = false;
+  private httpJoined = false;
+  private lastSyncSentAt = 0;
+  private syncFlushTimeout: any = null;
+  private pendingSyncState: Partial<RemoteSyncState> | null = null;
 
   // Deduplication set to avoid processing the exact same command twice (e.g. via WS and HTTP fallback)
   private processedCmdIds = new Set<string>();
@@ -119,7 +149,7 @@ export class RemoteClient {
     }
   ) {
     this.clientId = `client_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-    this.room = (room || 'STUDIO1').trim().toUpperCase();
+    this.room = extractRoomCode(room || '') || generateRoomCode();
     this.role = role;
     this.onStateCb = callbacks.onState;
     this.onCommandCb = callbacks.onCommand;
@@ -127,6 +157,27 @@ export class RemoteClient {
 
     this.currentStatus.room = this.room;
     this.init();
+  }
+
+  // Estado vindo da rede é dado não confiável: coage tipos e ignora
+  // estado mais velho que o último aplicado (poll fora de ordem).
+  private applyRemoteState(raw: any) {
+    if (!raw || typeof raw !== 'object') return;
+    const ts = typeof raw.timestamp === 'number' ? raw.timestamp : 0;
+    if (ts > 0 && ts < this.lastStateTimestamp) return;
+    if (ts > 0) this.lastStateTimestamp = ts;
+    const num = (v: any) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+    this.updateStatus({ isConnected: true, hasHost: true });
+    this.onStateCb?.({
+      isPlaying: typeof raw.isPlaying === 'boolean' ? raw.isPlaying : undefined,
+      speed: num(raw.speed),
+      fontSize: num(raw.fontSize),
+      progressPercent: num(raw.progressPercent),
+      scriptTitle: typeof raw.scriptTitle === 'string' ? raw.scriptTitle.slice(0, 200) : undefined,
+      wordCount: num(raw.wordCount),
+      inEditor: typeof raw.inEditor === 'boolean' ? raw.inEditor : undefined,
+      estimatedRemaining: num(raw.estimatedRemaining)
+    } as Partial<RemoteSyncState>);
   }
 
   private updateStatus(patch: Partial<RemoteStatus>) {
@@ -177,9 +228,8 @@ export class RemoteClient {
           if (!data || typeof data !== 'object') return;
 
           if (data.type === 'sync_state' && this.role === 'controller') {
-            this.updateStatus({ isConnected: true, hasHost: true });
-            this.onStateCb?.(data);
-          } else if (data.type === 'command' && this.role === 'host') {
+            this.applyRemoteState(data);
+          } else if (data.type === 'command' && (this.role === 'host' || data.action === 'test_signal')) {
             const cmdId = data.cmdId || `${data.action}_${data.timestamp}`;
             if (this.shouldProcessCommand(cmdId)) {
               this.updateStatus({ isConnected: true, controllersCount: Math.max(1, this.currentStatus.controllersCount) });
@@ -191,7 +241,7 @@ export class RemoteClient {
             if (data.role === 'controller' && this.role === 'host') {
               this.updateStatus({ controllersCount: Math.max(1, this.currentStatus.controllersCount + 1) });
             }
-          } else if (data.type === 'peer_ping') {
+          } else if (data.type === 'peer_ping' && data.fromRole && data.fromRole !== this.role) {
             this.broadcastChannel?.postMessage({
               type: 'peer_pong',
               sendTime: data.sendTime,
@@ -239,11 +289,12 @@ export class RemoteClient {
   private initStorageListener() {
     if (typeof window === 'undefined') return;
 
-    window.addEventListener('storage', (e) => {
+    this.storageHandler = (e) => {
       if (this.isDestroyed) return;
-      if (e.key === `tp_cmd_${this.room}` && this.role === 'host' && e.newValue) {
+      if (e.key === `tp_cmd_${this.room}` && e.newValue) {
         try {
           const cmd = JSON.parse(e.newValue);
+          if (this.role !== 'host' && cmd.action !== 'test_signal') return;
           const cmdId = cmd.cmdId || `${cmd.action}_${cmd.timestamp}`;
           if (this.shouldProcessCommand(cmdId)) {
             const payload = cmd.payload !== undefined ? cmd.payload : cmd;
@@ -252,11 +303,11 @@ export class RemoteClient {
         } catch {}
       } else if (e.key === `tp_state_${this.room}` && this.role === 'controller' && e.newValue) {
         try {
-          const state = JSON.parse(e.newValue);
-          this.onStateCb?.(state);
+          this.applyRemoteState(JSON.parse(e.newValue));
         } catch {}
       }
-    });
+    };
+    window.addEventListener('storage', this.storageHandler);
   }
 
   /**
@@ -266,10 +317,20 @@ export class RemoteClient {
     if (this.isDestroyed) return;
 
     if (this.ws) {
+      // Zera handlers antes de fechar: o onclose do socket antigo agendava
+      // uma reconexão que fechava o socket novo, em loop a cada 2,5s.
+      this.ws.onopen = null;
+      this.ws.onmessage = null;
+      this.ws.onclose = null;
+      this.ws.onerror = null;
       try {
         this.ws.close();
       } catch {}
       this.ws = null;
+    }
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
     }
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -278,8 +339,10 @@ export class RemoteClient {
     try {
       this.ws = new WebSocket(wsUrl);
 
+      const socket = this.ws;
       this.ws.onopen = () => {
-        if (this.isDestroyed) return;
+        if (this.isDestroyed || this.ws !== socket) return;
+        this.reconnectAttempts = 0;
         this.updateStatus({ isConnected: true, mode: 'websocket' });
 
         this.sendWs({
@@ -289,10 +352,10 @@ export class RemoteClient {
           clientId: this.clientId
         });
 
-        // Flush any pending messages that were queued while connecting
+        // Flush da fila, descartando comando velho (>10s já foi via HTTP)
         while (this.pendingWsMessages.length > 0) {
           const item = this.pendingWsMessages.shift();
-          if (item) this.sendWs(item);
+          if (item && Date.now() - item.queuedAt < 10_000) this.sendWs(item.data);
         }
 
         // If host, immediately push latest known state
@@ -309,41 +372,45 @@ export class RemoteClient {
         if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
         this.heartbeatInterval = setInterval(() => {
           if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.sendWs({ type: 'ping', clientId: this.clientId, sendTime: Date.now() });
+            this.lastPingId = `ping_${Date.now()}`;
+            this.sendWs({ type: 'ping', clientId: this.clientId, pingId: this.lastPingId, sendTime: Date.now() });
           }
         }, 2500);
 
         // Periodic peer ping between host and controllers for true device-to-device latency
         if (this.peerPingInterval) clearInterval(this.peerPingInterval);
         this.peerPingInterval = setInterval(() => {
-          if (this.ws && this.ws.readyState === WebSocket.OPEN && this.currentStatus.controllersCount > 0) {
+          if (this.role === 'host' && this.ws && this.ws.readyState === WebSocket.OPEN && this.currentStatus.controllersCount > 0) {
             this.sendWs({
               type: 'peer_ping',
               sendTime: Date.now(),
-              from: this.clientId
+              from: this.clientId,
+              fromRole: this.role
             });
           }
         }, 2500);
       };
 
       this.ws.onmessage = (event) => {
-        if (this.isDestroyed) return;
+        if (this.isDestroyed || this.ws !== socket) return;
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'pong') {
-            if (msg.sendTime) {
-              const rtt = Math.max(1, Date.now() - msg.sendTime);
+            if (msg.sendTime && (!msg.pingId || msg.pingId === this.lastPingId)) {
+              const rtt = Math.max(1, Math.min(10_000, Date.now() - msg.sendTime));
               this.updateLatency(rtt);
             }
             return;
           }
 
           if (msg.type === 'peer_ping') {
-            this.sendWs({
-              type: 'peer_pong',
-              sendTime: msg.sendTime,
-              from: this.clientId
-            });
+            if (!msg.fromRole || msg.fromRole !== this.role) {
+              this.sendWs({
+                type: 'peer_pong',
+                sendTime: msg.sendTime,
+                from: this.clientId
+              });
+            }
             return;
           }
 
@@ -366,7 +433,7 @@ export class RemoteClient {
               this.onStateCb?.(msg);
             }
           } else if (msg.type === 'command') {
-            if (this.role === 'host') {
+            if (this.role === 'host' || msg.action === 'test_signal') {
               const cmdId = msg.cmdId || `${msg.action}_${msg.timestamp}`;
               if (this.shouldProcessCommand(cmdId)) {
                 const action = msg.action;
@@ -385,17 +452,23 @@ export class RemoteClient {
       };
 
       this.ws.onclose = () => {
-        if (this.isDestroyed) return;
+        if (this.isDestroyed || this.ws !== socket) return;
+        this.ws = null;
         if (this.currentStatus.mode === 'websocket') {
-          this.updateStatus({ mode: 'polling' });
+          this.updateStatus({ mode: 'polling', isConnected: false });
         }
         if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
-        
-        // Exponential/staggered reconnect
+        if (this.peerPingInterval) clearInterval(this.peerPingInterval);
+
+        // Backoff exponencial com jitter (2,5s -> 30s): servidor fora do ar
+        // não vira martelada de reconexões.
+        this.reconnectAttempts++;
+        const base = Math.min(30000, 2500 * Math.pow(2, this.reconnectAttempts - 1));
+        const delay = base + Math.random() * 1000;
         clearTimeout(this.reconnectTimeout);
         this.reconnectTimeout = setTimeout(() => {
           this.connectWebSocket();
-        }, 2500);
+        }, delay);
       };
 
       this.ws.onerror = () => {
@@ -435,6 +508,11 @@ export class RemoteClient {
       });
       if (res.ok) {
         const data = await res.json();
+        this.httpJoined = true;
+        // Host novo não executa comandos antigos da fila: parte do último id
+        if (this.role === 'host' && typeof data.lastCommandId === 'number' && this.lastCommandId === 0) {
+          this.lastCommandId = data.lastCommandId;
+        }
         this.updateStatus({
           isConnected: true,
           mode: this.ws && this.ws.readyState === WebSocket.OPEN ? 'websocket' : 'polling',
@@ -442,17 +520,30 @@ export class RemoteClient {
           hasHost: data.hasHost ?? this.currentStatus.hasHost
         });
         if (data.state && this.role === 'controller') {
-          this.onStateCb?.(data.state);
+          this.applyRemoteState(data.state);
         }
       }
     } catch {}
   }
 
   private async httpPoll() {
+    if (this.pollInFlight) return;
+    if (this.role === 'host' && !this.httpJoined) {
+      await this.httpRegisterJoin();
+      if (!this.httpJoined) return;
+    }
+    this.pollInFlight = true;
     try {
       const startTime = Date.now();
       const url = `/api/remote/poll?room=${encodeURIComponent(this.room)}&role=${this.role}&clientId=${encodeURIComponent(this.clientId)}&since=${this.lastCommandId}`;
-      const res = await fetch(url);
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 4000);
+      let res: Response;
+      try {
+        res = await fetch(url, { signal: controller.signal });
+      } finally {
+        clearTimeout(timeout);
+      }
       if (res.ok) {
         const rtt = Math.max(1, Date.now() - startTime);
         if (this.currentStatus.mode === 'polling') {
@@ -468,7 +559,7 @@ export class RemoteClient {
         });
 
         if (this.role === 'controller' && data.state) {
-          this.onStateCb?.(data.state);
+          this.applyRemoteState(data.state);
         }
 
         if (this.role === 'host' && Array.isArray(data.commands)) {
@@ -484,7 +575,9 @@ export class RemoteClient {
           }
         }
       }
-    } catch {}
+    } catch {} finally {
+      this.pollInFlight = false;
+    }
   }
 
   private sendWs(data: any): boolean {
@@ -497,11 +590,11 @@ export class RemoteClient {
           return false;
         }
       } else if (this.ws.readyState === WebSocket.CONNECTING) {
-        // Queue message so it sends as soon as connection is opened
         if (this.pendingWsMessages.length < 40) {
-          this.pendingWsMessages.push(data);
+          this.pendingWsMessages.push({ data, queuedAt: Date.now() });
+          return true;
         }
-        return true;
+        return false; // fila cheia: não finge que enviou via WS
       }
     }
     return false;
@@ -514,13 +607,13 @@ export class RemoteClient {
   public sendCommand(action: string, payload: any = {}) {
     const cmdId = `cmd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const message = {
+      ...(payload && typeof payload === 'object' ? payload : {}),
       type: 'command',
       cmdId,
       action,
       payload,
       clientId: this.clientId,
       room: this.room,
-      ...payload,
       timestamp: Date.now()
     };
 
@@ -546,6 +639,7 @@ export class RemoteClient {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         room: this.room,
+        role: this.role,
         action,
         payload,
         cmdId,
@@ -560,6 +654,25 @@ export class RemoteClient {
    */
   public syncState(state: Partial<RemoteSyncState>) {
     this.lastSyncedState = { ...this.lastSyncedState, ...state };
+    this.pendingSyncState = { ...this.pendingSyncState, ...state };
+
+    const now = Date.now();
+    const elapsed = now - this.lastSyncSentAt;
+    if (elapsed >= 200) {
+      this.flushSyncState();
+    } else if (!this.syncFlushTimeout) {
+      this.syncFlushTimeout = setTimeout(() => {
+        this.syncFlushTimeout = null;
+        this.flushSyncState();
+      }, 200 - elapsed);
+    }
+  }
+
+  private flushSyncState() {
+    if (!this.pendingSyncState || this.isDestroyed) return;
+    const state = this.pendingSyncState;
+    this.pendingSyncState = null;
+    this.lastSyncSentAt = Date.now();
     const message = {
       type: 'sync_state',
       clientId: this.clientId,
@@ -596,11 +709,13 @@ export class RemoteClient {
   }
 
   public changeRoom(newRoom: string) {
-    const cleanRoom = (newRoom || 'STUDIO1').trim().toUpperCase();
+    this.pendingWsMessages = [];
+    this.lastStateTimestamp = 0;
+    const cleanRoom = extractRoomCode(newRoom || '') || generateRoomCode();
     this.room = cleanRoom;
     this.currentStatus.room = this.room;
-    this.lastCommandId = 0;
-    
+    // lastCommandId é global no servidor: manter evita replay da fila
+
     if (this.broadcastChannel) {
       try {
         this.broadcastChannel.close();
@@ -628,7 +743,7 @@ export class RemoteClient {
   }
 
   public forceReconnect() {
-    this.lastCommandId = 0;
+    this.reconnectAttempts = 0;
     this.connectWebSocket();
     this.httpRegisterJoin();
     if (this.role === 'controller') {
@@ -641,10 +756,20 @@ export class RemoteClient {
   public destroy() {
     this.isDestroyed = true;
     if (this.ws) {
+      // Zera handlers antes de fechar: o onclose do socket antigo agendava
+      // uma reconexão que fechava o socket novo, em loop a cada 2,5s.
+      this.ws.onopen = null;
+      this.ws.onmessage = null;
+      this.ws.onclose = null;
+      this.ws.onerror = null;
       try {
         this.ws.close();
       } catch {}
       this.ws = null;
+    }
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
     }
     if (this.broadcastChannel) {
       try {
