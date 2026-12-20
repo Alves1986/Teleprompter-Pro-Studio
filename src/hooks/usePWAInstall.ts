@@ -106,13 +106,15 @@ export function usePWAInstall(): PWAInstallState {
     try {
       await deferredPrompt.prompt();
       const choice = await deferredPrompt.userChoice;
+      // O prompt só pode ser usado uma vez, aceito ou dispensado
+      setDeferredPrompt(null);
       if (choice.outcome === 'accepted') {
         setIsInstalled(true);
-        setDeferredPrompt(null);
         return true;
       }
     } catch (err) {
       console.warn('Install prompt error:', err);
+      setDeferredPrompt(null);
     }
     return false;
   };

@@ -42,7 +42,7 @@ export default function ScriptManager({ scripts, setScripts, onSelect, currentId
       
       const saved = await scriptsApi.upsert(newScript);
       
-      setScripts(prev => [saved, ...prev]);
+      setScripts(prev => [saved, ...prev.filter(x => x.id !== saved.id)]);
       onSelect(saved);
       setStatusNotification({
         type: 'success',
@@ -108,9 +108,28 @@ export default function ScriptManager({ scripts, setScripts, onSelect, currentId
 
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = ''; // permite importar o mesmo arquivo de novo
     if (!file) return;
+    if (/\.(doc|docx)$/i.test(file.name)) {
+      setStatusNotification({
+        type: 'error',
+        message: 'Arquivos .doc/.docx não são suportados. Salve como .txt ou .md e importe novamente.'
+      });
+      setTimeout(() => setStatusNotification(null), 4000);
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setStatusNotification({ type: 'error', message: 'Arquivo maior que 5 MB não pode ser importado.' });
+      setTimeout(() => setStatusNotification(null), 4000);
+      return;
+    }
     const reader = new FileReader();
     setIsProcessing(true);
+    reader.onerror = () => {
+      setIsProcessing(false);
+      setStatusNotification({ type: 'error', message: 'Erro ao ler o arquivo selecionado.' });
+      setTimeout(() => setStatusNotification(null), 3500);
+    };
     reader.onload = async (ev) => {
       try {
         const rawContent = ev.target?.result as string;
@@ -120,22 +139,24 @@ export default function ScriptManager({ scripts, setScripts, onSelect, currentId
           try {
             const parsed = JSON.parse(rawContent);
             if (Array.isArray(parsed)) {
+              let imported = 0;
               for (const item of parsed) {
-                if (item.title && item.content !== undefined) {
+                if (item && typeof item.content === 'string') {
                   await scriptsApi.upsert(item);
+                  imported++;
                 }
               }
               const all = await scriptsApi.getAll();
               setScripts(all);
               setStatusNotification({
                 type: 'success',
-                message: `${parsed.length} roteiros importados com sucesso!`
+                message: `${imported} roteiro(s) importado(s) com sucesso!`
               });
               setTimeout(() => setStatusNotification(null), 3500);
               return;
             } else if (parsed.content !== undefined) {
               const saved = await scriptsApi.upsert(parsed);
-              setScripts(prev => [saved, ...prev]);
+              setScripts(prev => [saved, ...prev.filter(x => x.id !== saved.id)]);
               onSelect(saved);
               setStatusNotification({
                 type: 'success',
@@ -149,8 +170,7 @@ export default function ScriptManager({ scripts, setScripts, onSelect, currentId
           }
         }
 
-        // Limpa possíveis tags XML de arquivos exportados
-        const cleanContent = rawContent.replace(/<[^>]+>/g, '').trim();
+        const cleanContent = rawContent.trim();
 
         const newScript: SavedScript = {
           id: 'script-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
@@ -161,7 +181,7 @@ export default function ScriptManager({ scripts, setScripts, onSelect, currentId
         
         const saved = await scriptsApi.upsert(newScript);
         
-        setScripts(prev => [saved, ...prev]);
+        setScripts(prev => [saved, ...prev.filter(x => x.id !== saved.id)]);
         onSelect(saved);
         setStatusNotification({
           type: 'success',
@@ -183,13 +203,15 @@ export default function ScriptManager({ scripts, setScripts, onSelect, currentId
   };
 
   const handleExportBackup = () => {
-    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(scripts, null, 2));
+    const blob = new Blob([JSON.stringify(scripts, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
     const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute("href", dataStr);
+    downloadAnchor.setAttribute("href", url);
     downloadAnchor.setAttribute("download", `teleprompter-backup-${new Date().toISOString().slice(0, 10)}.json`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -199,7 +221,7 @@ export default function ScriptManager({ scripts, setScripts, onSelect, currentId
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-3">
           <label className="bg-[#1E2030] hover:bg-gray-800 text-white px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-lg text-xs sm:text-sm font-medium flex items-center gap-1.5 cursor-pointer transition-colors border border-gray-700 shrink-0">
             <Upload size={15} /> <span>Importar</span>
-            <input type="file" accept=".txt,.md,.json,.doc,.docx" onChange={handleImport} className="hidden" />
+            <input type="file" accept=".txt,.md,.json" onChange={handleImport} className="hidden" />
           </label>
           <button 
             onClick={handleExportBackup} 
@@ -253,7 +275,7 @@ export default function ScriptManager({ scripts, setScripts, onSelect, currentId
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-          {scripts.sort((a,b) => b.lastModified - a.lastModified).map(script => (
+          {[...scripts].sort((a,b) => b.lastModified - a.lastModified).map(script => (
             <div 
               key={script.id} 
               onClick={() => onSelect(script)}

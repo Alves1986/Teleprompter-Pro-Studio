@@ -37,7 +37,9 @@ export default function Login({ onLoginSuccess }: Props) {
       if (authError) throw authError;
 
       if (mode === 'signup') {
-        setSuccess('Conta criada com sucesso! Agora você pode fazer o login.');
+        setSuccess(data.session
+          ? 'Conta criada com sucesso! Agora você pode fazer o login.'
+          : 'Se o e-mail ainda não tiver conta, enviamos um link de confirmação. Confira sua caixa de entrada.');
         setMode('login');
         setPassword('');
         setLoading(false);
@@ -92,6 +94,7 @@ export default function Login({ onLoginSuccess }: Props) {
                   onChange={e => setFullName(e.target.value)}
                   className="w-full bg-black/40 border border-gray-800 rounded-xl py-3 pl-10 pr-4 text-white focus:outline-none focus:ring-2 focus:ring-amber-500/50 transition-all"
                   placeholder="Seu nome"
+                  autoComplete="name"
                 />
               </div>
             </div>
@@ -108,6 +111,7 @@ export default function Login({ onLoginSuccess }: Props) {
                 onChange={e => setEmail(e.target.value)}
                 className="w-full bg-black/40 border border-gray-800 rounded-xl py-3 pl-10 pr-4 text-white focus:outline-none focus:ring-2 focus:ring-amber-500/50 transition-all"
                 placeholder="exemplo@email.com"
+                  autoComplete="email"
               />
             </div>
           </div>
@@ -123,6 +127,7 @@ export default function Login({ onLoginSuccess }: Props) {
                 onChange={e => setPassword(e.target.value)}
                 className="w-full bg-black/40 border border-gray-800 rounded-xl py-3 pl-10 pr-4 text-white focus:outline-none focus:ring-2 focus:ring-amber-500/50 transition-all"
                 placeholder="••••••••"
+                  autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
               />
             </div>
           </div>

@@ -35,7 +35,8 @@ export function detectCurrentDevice(): DeviceProfile {
   // Detect OS
   if (/iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
     os = 'iOS';
-    deviceType = /iPad/.test(ua) || navigator.maxTouchPoints > 1 ? 'tablet' : 'mobile';
+    const isIPad = /iPad/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    deviceType = isIPad ? 'tablet' : 'mobile';
     name = deviceType === 'tablet' ? 'Apple iPad' : 'Apple iPhone';
   } else if (/Android/i.test(ua)) {
     os = 'Android';
@@ -63,16 +64,18 @@ export function detectCurrentDevice(): DeviceProfile {
 
   // Detect Browser
   let browser = 'Navegador';
-  if (/Chrome/i.test(ua) && !/Edge|Edg|OPR/i.test(ua)) {
-    browser = 'Chrome';
-  } else if (/Safari/i.test(ua) && !/Chrome/i.test(ua)) {
-    browser = 'Safari';
+  if (/SamsungBrowser/i.test(ua)) {
+    browser = 'Samsung Internet';
   } else if (/Edg/i.test(ua)) {
     browser = 'Edge';
+  } else if (/OPR|Opera/i.test(ua)) {
+    browser = 'Opera';
+  } else if (/Chrome/i.test(ua)) {
+    browser = 'Chrome';
   } else if (/Firefox/i.test(ua)) {
     browser = 'Firefox';
-  } else if (/SamsungBrowser/i.test(ua)) {
-    browser = 'Samsung Internet';
+  } else if (/Safari/i.test(ua)) {
+    browser = 'Safari';
   }
 
   // Generate or retrieve persistent local device ID
@@ -87,7 +90,8 @@ export function detectCurrentDevice(): DeviceProfile {
     deviceId = `dev_${Date.now().toString(36)}`;
   }
 
-  const supportsBluetooth = typeof navigator !== 'undefined' && 'bluetooth' in navigator;
+  const supportsBluetooth = typeof navigator !== 'undefined' &&
+    typeof (navigator as any).bluetooth?.requestDevice === 'function';
   const supportsGamepad = typeof navigator !== 'undefined' && 'getGamepads' in navigator;
 
   return {

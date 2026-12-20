@@ -132,10 +132,18 @@ export function useBluetoothGamepadVerifier(enabled = true) {
         }
       }
 
+      // Poda estado de aparelhos desconectados
+      const detectedIds = new Set(detected.map(d => d.id));
+      for (const id of Array.from(prevButtonsRef.current.keys())) {
+        if (!detectedIds.has(id)) prevButtonsRef.current.delete(id);
+      }
+
       setConnectedDevices(prev => {
-        // Keep any native BLE devices that were manually connected
         const nativeBle = prev.filter(d => d.isNativeBle);
-        return [...detected, ...nativeBle];
+        const next = [...detected, ...nativeBle];
+        const same = prev.length === next.length &&
+          prev.every((d, i) => d.id === next[i].id && d.connected === next[i].connected);
+        return same ? prev : next;
       });
     };
 
@@ -152,6 +160,8 @@ export function useBluetoothGamepadVerifier(enabled = true) {
     if (!enabled) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       // Pedals often send Space, PageDown, PageUp, ArrowUp, ArrowDown, Enter
       const pedalKeys = ['Space', 'PageDown', 'PageUp', 'ArrowUp', 'ArrowDown', 'BracketLeft', 'BracketRight'];
       if (pedalKeys.includes(e.code)) {
@@ -187,13 +197,31 @@ export function useBluetoothGamepadVerifier(enabled = true) {
       });
 
       if (device) {
+        // requestDevice só SELECIONA; sem gatt.connect() não há conexão
+        let gattConnected = false;
+        try {
+          if (device.gatt) {
+            await device.gatt.connect();
+            gattConnected = Boolean(device.gatt.connected);
+          }
+        } catch (gattErr) {
+          console.warn('BLE GATT connect error:', gattErr);
+        }
         const newDevice: BluetoothDeviceInfo = {
           id: device.id || `ble_${Date.now()}`,
           name: device.name || 'Dispositivo Bluetooth BLE',
           type: /pedal|foot/i.test(device.name || '') ? 'pedal' : 'ble',
-          connected: true,
+          connected: gattConnected,
           isNativeBle: true
         };
+        device.addEventListener?.('gattserverdisconnected', () => {
+          setConnectedDevices(prev => prev.map(d =>
+            d.id === newDevice.id ? { ...d, connected: false } : d
+          ));
+        });
+        if (!gattConnected) {
+          setBleError('Dispositivo selecionado, mas a conexão BLE não foi estabelecida. Confira se ele está ligado e em modo de pareamento.');
+        }
 
         setConnectedDevices(prev => {
           const filtered = prev.filter(d => d.id !== newDevice.id);
@@ -204,7 +232,7 @@ export function useBluetoothGamepadVerifier(enabled = true) {
           source: 'bluetooth_native',
           deviceId: newDevice.id,
           deviceName: newDevice.name,
-          action: 'Dispositivo Conectado com Sucesso'
+          action: gattConnected ? 'Dispositivo Conectado com Sucesso' : 'Dispositivo Selecionado (sem conexão)'
         });
       }
     } catch (err: any) {
@@ -215,6 +243,15 @@ export function useBluetoothGamepadVerifier(enabled = true) {
       setIsScanningBle(false);
     }
   };
+
+  useEffect(() => {
+    return () => {
+      if (audioContextRef.current) {
+        audioContextRef.current.close().catch(() => {});
+        audioContextRef.current = null;
+      }
+    };
+  }, []);
 
   return {
     currentProfile,

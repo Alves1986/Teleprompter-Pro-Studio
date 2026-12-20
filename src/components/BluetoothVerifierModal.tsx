@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { 
   X, 
   Smartphone, 
@@ -55,6 +55,7 @@ export default function BluetoothVerifierModal({
   } = useBluetoothGamepadVerifier(isOpen);
 
   const [activeTab, setActiveTab] = useState<'verifier' | 'guide'>('verifier');
+  const lastMobileSignalTsRef = useRef(0);
   const [testSentToast, setTestSentToast] = useState(false);
 
   // Auto-listen to signals forwarded from mobile via connectedMobileDevices
@@ -63,8 +64,11 @@ export default function BluetoothVerifierModal({
     const latestMobile = connectedMobileDevices.find(d => d.lastSignal);
     if (latestMobile && latestMobile.lastSignal) {
       const sig = latestMobile.lastSignal;
-      const isNew = !lastSignal || Math.abs(Date.now() - sig.timestamp) < 400;
+      // Só sinal realmente novo (antes, sinal velho registrava ao abrir o modal)
+      const isNew = sig.timestamp > lastMobileSignalTsRef.current &&
+        Date.now() - sig.timestamp < 5000;
       if (isNew) {
+        lastMobileSignalTsRef.current = sig.timestamp;
         registerSignal({
           source: 'remote_mobile',
           deviceId: latestMobile.id,

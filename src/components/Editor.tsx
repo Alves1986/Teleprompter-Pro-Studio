@@ -27,6 +27,10 @@ export default function Editor({ script, onChange, onDelete }: Props) {
   const stats = calculateStats(script.content);
   
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const latestScriptRef = useRef(script);
+  latestScriptRef.current = script;
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const aiSourceContentRef = useRef<string>('');
   const isFirstMountRef = useRef(true);
   const lastSavedContentRef = useRef(script.content);
   const lastSavedTitleRef = useRef(script.title);
@@ -73,6 +77,17 @@ export default function Editor({ script, onChange, onDelete }: Props) {
     };
   }, [script.content, script.title, script.id, onChange]);
 
+  useEffect(() => {
+    return () => {
+      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+      const latest = latestScriptRef.current;
+      if (latest.content !== lastSavedContentRef.current || latest.title !== lastSavedTitleRef.current) {
+        scriptsApi.upsert(latest).catch(err => console.error('Falha no flush do auto-save:', err));
+      }
+      aiAbortRef.current?.abort();
+    };
+  }, []);
+
   const handleManualSave = async () => {
     setSaveStatus('saving');
     try {
@@ -90,6 +105,10 @@ export default function Editor({ script, onChange, onDelete }: Props) {
   };
 
   const handleAiAction = async (type: 'split_intervals' | 'improve' | 'summarize' | 'generate') => {
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    aiSourceContentRef.current = script.content;
     setIsAiLoading(true);
     setAiActionType(type);
     setAiNotice(null);
@@ -103,6 +122,7 @@ export default function Editor({ script, onChange, onDelete }: Props) {
           content: script.content,
           promptText: aiPrompt,
         }),
+        signal: controller.signal,
       });
 
       const data = await response.json();
@@ -123,6 +143,7 @@ export default function Editor({ script, onChange, onDelete }: Props) {
         setAiNotice('Quebra automática de fala e pausas aplicadas com IA (sem alterar palavras).');
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       console.error(err);
       if (type === 'split_intervals') {
         const localProcessed = splitScriptIntervalsLocally(script.content);
@@ -139,6 +160,13 @@ export default function Editor({ script, onChange, onDelete }: Props) {
 
   const applyAiContent = () => {
     if (aiPreview) {
+      // Editou enquanto a IA processava: não sobrescrever sem avisar
+      if (aiActionType !== 'generate' && script.content !== aiSourceContentRef.current) {
+        const confirmed = window.confirm(
+          'Você editou o roteiro enquanto a IA processava. Aplicar a sugestão vai substituir o texto atual (incluindo suas edições recentes). Continuar?'
+        );
+        if (!confirmed) return;
+      }
       onChange({ ...script, content: aiPreview, lastModified: Date.now() });
       setAiPreview(null);
       setShowAiModal(false);
@@ -154,9 +182,14 @@ export default function Editor({ script, onChange, onDelete }: Props) {
   };
 
   const handlePrint = () => {
+    const escapeHtml = (text: string) => text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
     const printContent = script.content
       .split('\n')
-      .map(line => `<p style="font-size:16pt;line-height:2;margin-bottom:8pt">${line || '&nbsp;'}</p>`)
+      .map(line => `<p style="font-size:16pt;line-height:2;margin-bottom:8pt">${line ? escapeHtml(line) : '&nbsp;'}</p>`)
       .join('');
     
     const printWindow = window.open('', '_blank');
@@ -164,14 +197,14 @@ export default function Editor({ script, onChange, onDelete }: Props) {
     printWindow.document.write(`
       <html>
         <head>
-          <title>${script.title} - Roteiro</title>
+          <title>${escapeHtml(script.title)} - Roteiro</title>
           <style>
             body { font-family: 'Courier New', monospace; max-width: 800px; margin: 40px auto; color: #000; }
             @media print { body { margin: 0; } }
           </style>
         </head>
         <body>
-          <h1>${script.title}</h1>
+          <h1>${escapeHtml(script.title)}</h1>
           <hr/>
           ${printContent}
         </body>
@@ -207,7 +240,7 @@ export default function Editor({ script, onChange, onDelete }: Props) {
             {saveStatus === 'saved' && (
               <>
                 <Check size={12} className="text-green-500" />
-                <span className="text-green-500/70">Salvo no Supabase</span>
+                <span className="text-green-500/70">Salvo neste aparelho</span>
               </>
             )}
             {saveStatus === 'error' && (
@@ -219,7 +252,7 @@ export default function Editor({ script, onChange, onDelete }: Props) {
             {saveStatus === 'idle' && script.id !== 'temp' && (
               <>
                 <Save size={12} className="text-gray-600" />
-                <span className="text-gray-600">Nuvem atualizada</span>
+                <span className="text-gray-600">Salvo neste aparelho</span>
               </>
             )}
           </div>
@@ -353,7 +386,7 @@ export default function Editor({ script, onChange, onDelete }: Props) {
 
       {showAiModal && (
         <div className="bg-[#141624] border border-indigo-900/60 rounded-xl p-4 sm:p-5 mb-2 relative animate-in fade-in slide-in-from-top-2 shadow-2xl">
-          <button onClick={() => { setShowAiModal(false); setAiPreview(null); setAiNotice(null); }} className="absolute top-4 right-4 text-gray-400 hover:text-white p-1 rounded hover:bg-gray-800">
+          <button onClick={() => { aiAbortRef.current?.abort(); setIsAiLoading(false); setShowAiModal(false); setAiPreview(null); setAiNotice(null); }} className="absolute top-4 right-4 text-gray-400 hover:text-white p-1 rounded hover:bg-gray-800">
             <X size={18} />
           </button>
           
@@ -535,7 +568,7 @@ export default function Editor({ script, onChange, onDelete }: Props) {
              <span className="text-xl text-gray-300 font-mono">{stats.estimatedSegments}</span>
            </div>
            
-           <div className="col-span-4 flex gap-4 text-xs text-gray-500 mt-2 border-t border-gray-800 pt-3">
+           <div className="col-span-2 md:col-span-4 flex flex-wrap gap-4 text-xs text-gray-500 mt-2 border-t border-gray-800 pt-3">
              <span className="flex items-center gap-1"><AlertCircle size={12}/> Caracteres: {stats.charCount}</span>
              <span className="flex items-center gap-1"><AlertCircle size={12}/> Linhas: {stats.lineCount}</span>
              <span className="flex items-center gap-1"><AlertCircle size={12}/> Média Palavras/Linha: {stats.avgWordsPerLine}</span>

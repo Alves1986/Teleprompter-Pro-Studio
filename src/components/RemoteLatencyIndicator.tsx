@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { AlertTriangle, CheckCircle2, ChevronDown, Smartphone, Activity } from 'lucide-react';
 import { RemoteStatus, SignalQuality } from '../services/remoteService';
 
@@ -18,15 +18,34 @@ export default function RemoteLatencyIndicator({
   isCompact = false
 }: Props) {
   const [showPopover, setShowPopover] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showPopover) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowPopover(false);
+    };
+    const onClick = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setShowPopover(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    document.addEventListener('mousedown', onClick);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onClick);
+    };
+  }, [showPopover]);
 
   // If no remote device is connected and no status, don't show
   if (!status || (!status.isConnected && controllersCount === 0)) {
     return null;
   }
 
-  const latency = status.latencyMs ?? (status.mode === 'broadcast' ? 2 : 35);
+  const latency = status.latencyMs ?? (status.mode === 'broadcast' ? 2 : null);
   const quality: SignalQuality = status.signalQuality || (
-    latency <= 55 ? 'excellent' : latency <= 125 ? 'good' : latency <= 250 ? 'fair' : 'poor'
+    latency === null ? 'good' : latency <= 55 ? 'excellent' : latency <= 125 ? 'good' : latency <= 250 ? 'fair' : 'poor'
   );
 
   const isLagWarning = quality === 'poor';
@@ -89,14 +108,14 @@ export default function RemoteLatencyIndicator({
   const theme = getQualityTheme();
 
   return (
-    <div className={`relative inline-block ${className}`}>
+    <div ref={rootRef} className={`relative inline-block ${className}`}>
       {/* Visual Signal Strength & Latency Trigger Button */}
       <button
         onClick={() => setShowPopover(prev => !prev)}
         className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-full border backdrop-blur-md shadow-lg transition-all touch-manipulation cursor-pointer active:scale-95 ${theme.bg} ${theme.border} ${theme.text} ${
           isLagWarning ? 'animate-pulse' : ''
         }`}
-        title={`Conexão Mobile: ${latency}ms (${theme.label}). Clique para detalhes de latência pré-take.`}
+        title={latency === null ? 'Medindo latência da conexão...' : `Conexão Mobile: ${latency}ms (${theme.label}). Clique para detalhes.`}
       >
         {/* Cellular / Wi-Fi Signal Bars */}
         <div className="flex items-end gap-0.5 h-3.5 px-0.5" aria-hidden="true">
@@ -108,7 +127,7 @@ export default function RemoteLatencyIndicator({
 
         {/* Latency Number */}
         <span className="font-mono text-xs font-bold tracking-tight">
-          {latency < 5 ? '<5ms' : `${latency}ms`}
+          {latency === null ? '--ms' : latency < 5 ? '<5ms' : `${latency}ms`}
         </span>
 
         {/* Quality Label on Medium+ screens */}
@@ -159,7 +178,7 @@ export default function RemoteLatencyIndicator({
             <div className="bg-[#1E2030]/80 p-2 rounded-lg border border-gray-800">
               <div className="text-gray-400 text-[10px] font-sans">Latência RTT:</div>
               <div className={`font-bold text-sm mt-0.5 ${theme.text}`}>
-                {latency < 5 ? '<5 ms' : `${latency} ms`}
+                {latency === null ? 'medindo...' : latency < 5 ? '<5 ms' : `${latency} ms`}
               </div>
             </div>
 
